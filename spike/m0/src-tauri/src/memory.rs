@@ -32,6 +32,10 @@ pub fn sample(sys: &mut System) -> Sample {
     loop {
         let before = tree.len();
         for (pid, process) in sys.processes() {
+            // On Linux every thread is listed too, with its process's memory: skip them.
+            if process.thread_kind().is_some() {
+                continue;
+            }
             if let Some(parent) = process.parent() {
                 if tree.contains(&parent) {
                     tree.insert(*pid);
