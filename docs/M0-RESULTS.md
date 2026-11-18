@@ -38,8 +38,23 @@ What this shows:
 - Working set double-counts shared memory, so treat these as upper bounds.
 - The GitHub Linux memory numbers in the first run were wrong: Linux threads were counted as processes. That's fixed in `memory.rs`.
 
+## Compared with ARTIKA 1.3.14's engine (same PC, same pages, minutes apart)
+`scripts/electron-compare/main.cjs` runs Electron 43.6.0, the version 1.3.14 ships, the way 1.3.14 does: one window, and one `WebContentsView` with its own `persist:` partition per profile. Its shell is a blank page, so its numbers are slightly *below* the real 1.3.14. Electron run 2 is shown; in run 1 Discord hit a network error.
+
+| State (working set, MB) | Super ARTIKA M0 (Tauri, WebView2) | Electron 43 (1.3.14 engine) |
+|---|---|---|
+| Shell only | 341 | 312 |
+| 1 X page | 695 | 862 |
+| 3 X pages | **2015** | **1604** |
+| 2 X + 1 Discord | **2244** | **1443** |
+| 3 X + 1 Discord (1.3.14 keeps all loaded) | n/a (budget 3) | 1725 |
+| Everything closed | 361 | 646 |
+
+X load time was 4–27 s in M0 and 4–8 s in Electron. Discord took 24 s in both.
+
+**Conclusion so far: Tauri on Windows doesn't save memory per page.** With one profile it's lighter, and it gives memory back better when pages close. With several profiles open it uses about 400–800 MB *more*, because each profile starts its own WebView2 browser. The page itself (X, Discord) is most of the cost in both engines. **The big saving is the live-page budget:** limiting how many pages stay loaded, plus checking unread counts without loading pages. That works in either engine.
+
 ## Still open
-1. **Electron comparison on the same PC:** run 1.3.14's engine with the same 3 X pages + Discord and measure it the same way.
-2. **X on WebKitGTK from a home connection:** run the AppImage on a Zorin PC, or in a Linux VM or WSL on this PC: `M0_AUTOTEST=1 M0_AUTOTEST_EXIT=1 ./Super.ARTIKA.M0_0.0.1_amd64.AppImage`. The report is written to `~/.local/share/com.artika.super.m0/m0-report.md`.
-3. **Shared WebView2 browser process for all profiles** (profile names), then measure again.
-4. **Signed-in use and smoothness on a real old PC.** This needs a person with test X/Discord accounts.
+1. **X on WebKitGTK from a home connection:** run the AppImage on a Zorin PC, or in a Linux VM or WSL on this PC: `M0_AUTOTEST=1 M0_AUTOTEST_EXIT=1 ./Super.ARTIKA.M0_0.0.1_amd64.AppImage`. The report is written to `~/.local/share/com.artika.super.m0/m0-report.md`.
+2. **Shared WebView2 browser process for all profiles** (profile names), then measure again.
+3. **Signed-in use and smoothness on a real old PC.** This needs a person with test X/Discord accounts.
