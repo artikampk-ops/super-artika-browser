@@ -74,6 +74,33 @@ X login page load: about 3 s in shared mode. Discord: 7.6 s.
 
 Note: in shared mode the pages are created through wry directly, not Tauri's webview API. M1 keeps this split: Tauri for the shell, a small page-engine layer (`pages.rs`) for site pages. This also gives direct access to WebView2's request filter, which the account guard needs.
 
+## Zorin's engine on a home connection (Ubuntu 22.04 in WSL2 on the home PC)
+Ubuntu 22.04.5 is the base of Zorin OS 17. It ran in WSL2 with WSLg on the home PC, so it used the home internet connection. The M0 `.deb` was installed with `apt`, which pulled `libwebkit2gtk-4.1-0 2.50.4-0ubuntu0.22.04.1` from Ubuntu's repository. That is the same package Zorin 17 gets.
+
+**10 / 10 checks passed in both runs.** The two runs used the same user agent: WebKitGTK's own default, `... AppleWebKit/605.1.15 ... Version/60.5 Safari/605.1.15`. A Safari user agent wasn't needed.
+
+| Check | Result |
+|---|---|
+| X login page, 3 profiles | ✅ about 3 s each, 1.6 s when reopened after suspending |
+| Discord login page | ✅ 12.6 s |
+| Profile isolation, in-page guard, navigation guard, live-page budget, storage folders | ✅ |
+
+**X works on WebKitGTK.** The earlier GitHub failure was Cloudflare blocking data-centre addresses.
+
+Memory (RSS, MB). Linux RSS counts shared libraries in every process, so these are upper bounds and can't be compared directly with Windows working set:
+
+| State | Total | WebKit web processes | WebKit network processes | App |
+|---|---|---|---|---|
+| Shell only | 432 | 198 (1) | 48 (1) | 185 |
+| 1 X page | 1008 | 677 (3) | 149 (2) | 190 |
+| 3 X pages | 2132 | 1574 (7) | 368 (4) | 192 |
+| 2 X + 1 Discord | 2441 | 1706 (6) | 498 (5) | 194 |
+| All pages suspended | 884 | 204 (1) | **498 (5)** | 194 |
+
+Found and still to fix on Linux:
+- **Network processes aren't released on suspend.** Each profile has its own WebKit context, which means its own network process of about 100 MB RSS, and the context stays alive after its page closes. M1 must drop a profile's context when its page is suspended (or pool them), so that suspending really frees memory.
+- WebKitGTK 4.1 can't share one network process between isolated profiles (that needs WebKitGTK 6 / GTK 4), so expect roughly one network process per *live* profile.
+- Next measurement: Electron 43 in the same Ubuntu with PSS (`scripts/measure-tree.sh`), for a like-for-like Linux comparison.
+
 ## Still open
-1. **X on WebKitGTK from a home connection:** run the AppImage on a Zorin PC, or in a Linux VM or WSL on this PC: `M0_AUTOTEST=1 M0_AUTOTEST_EXIT=1 ./Super.ARTIKA.M0_0.0.1_amd64.AppImage`. The report is written to `~/.local/share/com.artika.super.m0/m0-report.md`.
-2. **Signed-in use and smoothness on a real old PC.** This needs a person with test X/Discord accounts.
+1. **Signed-in use and smoothness on a real old PC.** This needs a person with test X/Discord accounts.
