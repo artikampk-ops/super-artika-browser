@@ -604,7 +604,10 @@ fn main() {
                 // Same WebView2 user-data folder as the pages: one shared browser process.
                 shell = shell.data_directory(pages::shared_user_data(app.handle()));
             }
-            window.add_child(shell, LogicalPosition::new(0.0, 0.0), LogicalSize::new(1280.0, 800.0))?;
+            #[allow(unused_variables)]
+            let shell = window.add_child(shell, LogicalPosition::new(0.0, 0.0), LogicalSize::new(1280.0, 800.0))?;
+            #[cfg(not(windows))]
+            pages::prepare_shell(&shell);
             let handle = app.handle().clone();
             window.on_window_event(move |event| match event {
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {

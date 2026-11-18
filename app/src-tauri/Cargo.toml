@@ -25,6 +25,10 @@ artika-tabs = { path = "../../crates/tabs" }
 [target.'cfg(windows)'.dependencies]
 wry = "0.57"
 
+# Linux: pages are placed with GTK directly (Tauri stacks child webviews). Same gtk as tauri.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
 [profile.release]
 codegen-units = 1
 lto = true

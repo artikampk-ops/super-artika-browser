@@ -84,6 +84,13 @@ pub fn eval(app: &AppHandle, label: &str, js: &str) {
     engine::eval(app, label, js);
 }
 
+/// Linux: lets pages be placed over the shell (see the Linux engine). Call once, right
+/// after the shell webview is created.
+#[cfg(not(windows))]
+pub fn prepare_shell(shell: &tauri::Webview) {
+    engine::prepare_shell(shell);
+}
+
 /// Moves keyboard focus into the page.
 pub fn focus(app: &AppHandle, label: &str) {
     engine::focus(app, label);
@@ -224,13 +231,18 @@ mod engine {
 
 #[cfg(not(windows))]
 mod engine {
+    //! Tauri child webviews. On Linux, Tauri packs every child webview into the window's
+    //! vertical GtkBox, so they stack and ignore their positions. The shell is therefore
+    //! wrapped in a GtkOverlay whose top layer is a GtkFixed; each page's widget is moved
+    //! into that layer and placed exactly over the shell's content area.
     use super::{PageEvent, PageSpec};
-    use tauri::webview::{NewWindowResponse, PageLoadEvent};
+    use gtk::prelude::*;
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::Duration;
-    use tauri::webview::WebviewBuilder;
+    use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
     use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl};
     use url::Url;
 
@@ -239,6 +251,30 @@ mod engine {
     /// Time for a closed page's last cookie and storage writes to land before its network
     /// process is ended.
     const SETTLE: Duration = Duration::from_secs(4);
+
+    thread_local! {
+        /// Main thread only: the layer pages live in, and each page's widget.
+        static LAYER: RefCell<Option<gtk::Fixed>> = const { RefCell::new(None) };
+        static WIDGETS: RefCell<HashMap<String, gtk::Widget>> = RefCell::new(HashMap::new());
+    }
+
+    /// Wraps the shell webview in an overlay with a free-positioning layer for the pages.
+    pub fn prepare_shell(shell: &tauri::Webview) {
+        let _ = shell.with_webview(|platform| {
+            let widget: gtk::Widget = platform.inner().upcast();
+            let Some(vbox) = widget.parent().and_then(|p| p.downcast::<gtk::Box>().ok()) else { return };
+            let overlay = gtk::Overlay::new();
+            let layer = gtk::Fixed::new();
+            vbox.remove(&widget);
+            overlay.add(&widget);
+            overlay.add_overlay(&layer);
+            // Clicks outside the pages reach the shell underneath.
+            overlay.set_overlay_pass_through(&layer, true);
+            vbox.pack_start(&overlay, true, true, 0);
+            overlay.show_all();
+            LAYER.with(|l| *l.borrow_mut() = Some(layer));
+        });
+    }
 
     pub fn create(app: &AppHandle, spec: &PageSpec, on_navigation: impl Fn(&Url) -> bool + Send + 'static) -> Result<(), String> {
         let window = app.get_window("main").ok_or("no main window")?;
@@ -265,12 +301,29 @@ mod engine {
         let webview = window
             .add_child(builder, LogicalPosition::new(0.0, 0.0), LogicalSize::new(10.0, 10.0))
             .map_err(|e| e.to_string())?;
-        let _ = webview.hide();
+        let label = spec.label.clone();
+        let _ = webview.with_webview(move |platform| {
+            let widget: gtk::Widget = platform.inner().upcast();
+            LAYER.with(|layer| {
+                if let Some(layer) = layer.borrow().as_ref() {
+                    if let Some(parent) = widget.parent().and_then(|p| p.downcast::<gtk::Container>().ok()) {
+                        parent.remove(&widget);
+                    }
+                    layer.put(&widget, 0, 0);
+                }
+            });
+            widget.hide();
+            WIDGETS.with(|w| w.borrow_mut().insert(label, widget));
+        });
         DIRS.lock().unwrap().get_or_insert_with(HashMap::new).insert(spec.label.clone(), spec.data_dir.clone());
         Ok(())
     }
 
     pub fn close(app: &AppHandle, label: &str) {
+        let key = label.to_string();
+        let _ = app.run_on_main_thread(move || {
+            WIDGETS.with(|w| w.borrow_mut().remove(&key));
+        });
         if let Some(w) = app.get_webview(label) {
             let _ = w.close();
         }
@@ -312,16 +365,25 @@ mod engine {
     fn release_network_process(_dir: &std::path::Path) {}
 
     pub fn place(app: &AppHandle, label: &str, show: bool, (x, y, width, height): (f64, f64, f64, f64)) {
-        if let Some(w) = app.get_webview(label) {
-            if show {
-                let _ = w.set_position(LogicalPosition::new(x, y));
-                let _ = w.set_size(LogicalSize::new(width, height));
-                let _ = w.show();
-                let _ = w.set_focus();
-            } else {
-                let _ = w.hide();
-            }
-        }
+        let label = label.to_string();
+        let _ = app.run_on_main_thread(move || {
+            WIDGETS.with(|widgets| {
+                let widgets = widgets.borrow();
+                let Some(widget) = widgets.get(&label) else { return };
+                if show {
+                    LAYER.with(|layer| {
+                        if let Some(layer) = layer.borrow().as_ref() {
+                            layer.move_(widget, x.round() as i32, y.round() as i32);
+                        }
+                    });
+                    widget.set_size_request(width.round().max(1.0) as i32, height.round().max(1.0) as i32);
+                    widget.show();
+                    widget.grab_focus();
+                } else {
+                    widget.hide();
+                }
+            });
+        });
     }
 
     pub fn navigate(app: &AppHandle, label: &str, url: &Url) {
@@ -337,9 +399,13 @@ mod engine {
     }
 
     pub fn focus(app: &AppHandle, label: &str) {
-        if let Some(w) = app.get_webview(label) {
-            let _ = w.set_focus();
-        }
+        let label = label.to_string();
+        let _ = app.run_on_main_thread(move || {
+            WIDGETS.with(|w| {
+                if let Some(widget) = w.borrow().get(&label) {
+                    widget.grab_focus();
+                }
+            })
+        });
     }
 }
-
