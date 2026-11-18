@@ -262,7 +262,7 @@
         <div class="id">
           <h2>{displayName(p)}</h2>
           <div class="meta">
-            <span class="muted">{p.username}</span>
+            {#if displayName(p) !== p.username}<span class="muted">{p.username}</span>{/if}
             <span class="chip accent">{roleLabel(p.role)}</span>
             <span class="chip" class:ok={p.online}>{p.online ? 'Online' : 'Offline'}</span>
             {#if p.maintenance}<span class="chip warn"><Icon name="lock" size={12} /> Locked</span>{/if}

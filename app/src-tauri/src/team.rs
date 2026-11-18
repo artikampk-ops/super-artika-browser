@@ -70,12 +70,31 @@ pub async fn user_action(app: AppHandle, state: State<'_, AppState>, action: Use
 pub async fn admin_action(app: AppHandle, state: State<'_, AppState>, action: AdminAction) -> Result<ActionResult, String> {
     let api = client(&state).await;
     let result = api.admin_action(&action).await.map_err(describe)?;
-    // Assignments may have changed the signed-in user's own profiles: show that at once
-    // rather than at the next 15-s check.
+    // Assignments may have changed the signed-in user's own profiles, or those of a team
+    // member whose page is open here: apply that at once rather than at the next check.
     if let Ok(workspace) = api.workspace(None).await {
         workspace_changed(&app, workspace);
     }
+    for owner in open_team_owners(&state) {
+        match api.workspace(Some(owner)).await {
+            Ok(workspace) => {
+                state.session.lock().unwrap().viewed.insert(owner, workspace.clone());
+                prune_pages(&app, &workspace);
+            }
+            Err(ApiError::Forbidden { .. }) => forget(&app, &state, owner),
+            Err(_) => {}
+        }
+    }
     Ok(result)
+}
+
+/// Other people whose pages are open here.
+fn open_team_owners(state: &State<'_, AppState>) -> Vec<i64> {
+    let me = state.session.lock().unwrap().current.as_ref().map(|c| c.user.id);
+    let mut owners: Vec<i64> = state.pages.lock().unwrap().live.iter().map(|l| l.owner).filter(|o| Some(*o) != me).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    owners
 }
 
 /// A deleted user: close their pages and drop their workspace.

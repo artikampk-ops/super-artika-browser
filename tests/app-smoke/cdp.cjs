@@ -3,6 +3,7 @@
 //   node cdp.cjs eval <urlPart> "<js expression>"
 //   node cdp.cjs shot <urlPart> <file.png>
 //   node cdp.cjs login <username-env-key> <password-env-key>
+//   node cdp.cjs click "<button text>"   (first shell button whose text contains it)
 const fs = require('fs');
 const path = require('path');
 
@@ -43,6 +44,10 @@ const [cmd, a, b] = process.argv.slice(2);
   if (cmd === 'list') console.log((await targets()).map(t => `${t.type} ${t.url} ${t.title}`).join('\n'));
   else if (cmd === 'eval') console.log(JSON.stringify(await evaluate(a, b)));
   else if (cmd === 'shot') console.log(await shot(a, b));
+  else if (cmd === 'click') {
+    const js = `(() => { const b = [...document.querySelectorAll('button')].find(b => b.innerText.trim().includes(${JSON.stringify(a)})); if (!b) return 'not found'; b.click(); return 'clicked ' + b.innerText.trim(); })()`;
+    console.log(await evaluate('tauri.localhost', js));
+  }
   else if (cmd === 'login') {
     const env = JSON.parse(fs.readFileSync(path.join(__dirname, 'test-server.json'), 'utf8'));
     const set = (sel, value) => `(() => { const el = document.querySelector(${JSON.stringify(sel)}); const proto = Object.getPrototypeOf(el); Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, ${JSON.stringify(value)}); el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`;

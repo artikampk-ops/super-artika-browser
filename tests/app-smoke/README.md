@@ -19,6 +19,7 @@ touches the real server. Used on 18 Nov 2026 for the first 0.1.0 check.
    - `node cdp.cjs list`
    - `node cdp.cjs shot tauri.localhost home.png`
    - `node cdp.cjs eval x.com "location.href"`
+   - `node cdp.cjs click "<button text>"` clicks the first shell button with that text
 
 What the 0.1.0 run checked:
 - An unapproved device is refused, with the device ID in the message.
@@ -29,3 +30,18 @@ What the 0.1.0 run checked:
 - Memory with 2 X pages + Discord: 1424 MB.
 - The remembered sign-in survives a restart and is encrypted on disk.
 - Sign-out removes the remembered sign-in.
+
+What the 0.2.0 run checked (People and X profiles screens), signed in as the owner (super admin):
+- People shows the whole tree, online status, and a person's details and workspace.
+- "Add" creates an employee under the team lead; only valid roles and managers are offered.
+- An admin can create an X profile for a person, lock and unlock them, and assign a profile
+  to several people from X profiles. Assigning one to yourself shows it in your sidebar at once.
+- Opening a team member's profile loads it with their own sign-in, labelled with their name in
+  the toolbar and listed under "Team pages".
+
+Signed in as the team lead:
+- They see only themselves and their own team. There is no X profiles screen, and they have
+  no admin buttons.
+- They can unlock their employee.
+- The account guard still applies on the employee's X page: the password page is redirected
+  and account-settings requests are blocked.

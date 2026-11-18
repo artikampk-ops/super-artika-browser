@@ -157,7 +157,7 @@
           <label class="opt">
             <input type="checkbox" checked={chosen.includes(u.id)} onchange={() => toggle(u.id)} />
             <span class="nm">{displayName(u)}</span>
-            <span class="muted">{u.username}</span>
+            {#if displayName(u) !== u.username}<span class="muted">{u.username}</span>{/if}
           </label>
         {/each}
       {:else}<p class="muted">No one matches.</p>{/each}
