@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autotest;
 mod memory;
 mod policy;
 mod xbadge;
@@ -87,7 +88,15 @@ struct SpikeEvent {
     detail: serde_json::Value,
 }
 
+/// Every event, kept for the automatic test report.
+pub(crate) static EVENTS: Mutex<Vec<(String, Option<String>, serde_json::Value)>> = Mutex::new(Vec::new());
+
 fn emit(app: &AppHandle, kind: &str, profile: Option<&str>, detail: serde_json::Value) {
+    if let Ok(mut events) = EVENTS.lock() {
+        if events.len() < 5000 {
+            events.push((kind.to_string(), profile.map(String::from), detail.clone()));
+        }
+    }
     let _ = app.emit(
         "m0-event",
         SpikeEvent { kind: kind.into(), profile: profile.map(Into::into), detail },
@@ -184,7 +193,15 @@ fn profiles(state: State<'_, Spike>) -> Vec<ProfileState> {
 }
 
 #[tauri::command]
-async fn open_profile(app: AppHandle, state: State<'_, Spike>, key: String) -> Result<(), String> {
+async fn open_profile(app: AppHandle, key: String) -> Result<(), String> {
+    open_profile_now(&app, &key)
+}
+
+/// Opens (or shows) a profile's page. Must not be called on the main thread.
+pub(crate) fn open_profile_now(app: &AppHandle, key: &str) -> Result<(), String> {
+    let app = app.clone();
+    let key = key.to_string();
+    let state = app.state::<Spike>();
     let def = profile(&key).ok_or("unknown profile")?;
     let (to_close, create_label, ua_mode) = {
         let mut g = state.inner.lock().unwrap();
@@ -265,17 +282,29 @@ async fn suspend_profile(app: AppHandle, state: State<'_, Spike>, key: String) -
 }
 
 #[tauri::command]
-async fn suspend_all(app: AppHandle, state: State<'_, Spike>) -> Result<(), String> {
+async fn suspend_all(app: AppHandle) -> Result<(), String> {
+    suspend_all_now(&app);
+    Ok(())
+}
+
+pub(crate) fn suspend_all_now(app: &AppHandle) {
     let all: Vec<Live> = {
+        let state = app.state::<Spike>();
         let mut g = state.inner.lock().unwrap();
         g.active = None;
         g.live.drain(..).collect()
     };
     for live in all {
-        suspend_label(&app, &live.key, &live.label);
+        suspend_label(app, &live.key, &live.label);
     }
-    relayout(&app);
-    Ok(())
+    relayout(app);
+}
+
+/// (key, webview label) of every live page, least recently used first.
+pub(crate) fn live_pages(app: &AppHandle) -> Vec<(String, String)> {
+    let state = app.state::<Spike>();
+    let g = state.inner.lock().unwrap();
+    g.live.iter().map(|l| (l.key.clone(), l.label.clone())).collect()
 }
 
 #[tauri::command]
@@ -304,7 +333,8 @@ async fn set_budget(app: AppHandle, state: State<'_, Spike>, budget: usize) -> R
 #[tauri::command]
 async fn set_ua_mode(app: AppHandle, state: State<'_, Spike>, mode: String) -> Result<(), String> {
     state.inner.lock().unwrap().ua_mode = mode;
-    suspend_all(app, state).await
+    suspend_all_now(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -555,6 +585,9 @@ fn main() {
             start_page_drain(app.handle().clone());
             start_memory_log(app.handle().clone());
             start_background_badges(app.handle().clone());
+            if autotest::enabled() {
+                autotest::run(app.handle().clone());
+            }
             Ok(())
         })
         .run(tauri::generate_context!())
