@@ -91,6 +91,18 @@ pub fn prepare_shell(shell: &tauri::Webview) {
     engine::prepare_shell(shell);
 }
 
+/// Runs `js` (an expression that evaluates to a string) in the page and hands the string
+/// to `done` (None when the page is gone or the script failed). Returns at once.
+pub fn run_script(app: &AppHandle, label: &str, js: &str, done: impl FnOnce(Option<String>) + Send + 'static) {
+    engine::run_script(app, label, js, done);
+}
+
+/// The cookies (name, value) the page's profile has for `url`, HTTP-only ones included.
+/// Blocks; never call it on the main thread.
+pub fn cookies(app: &AppHandle, label: &str, url: &str) -> Vec<(String, String)> {
+    engine::cookies(app, label, url)
+}
+
 /// Moves keyboard focus into the page.
 pub fn focus(app: &AppHandle, label: &str) {
     engine::focus(app, label);
@@ -227,6 +239,45 @@ mod engine {
         let label = label.to_string();
         later(app, move || with_page(&label, |w| drop(w.focus())));
     }
+
+    pub fn run_script(app: &AppHandle, label: &str, js: &str, done: impl FnOnce(Option<String>) + Send + 'static) {
+        let (label, js) = (label.to_string(), js.to_string());
+        let done = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
+        later(app, move || {
+            let mut started = false;
+            with_page(&label, |w| {
+                let done = done.clone();
+                started = w
+                    .evaluate_script_with_callback(&js, move |json| {
+                        // WebView2 hands back the result as JSON: a string comes quoted.
+                        let text = serde_json::from_str::<String>(&json).unwrap_or(json);
+                        if let Some(f) = done.lock().unwrap().take() {
+                            f(Some(text));
+                        }
+                    })
+                    .is_ok();
+            });
+            if !started {
+                if let Some(f) = done.lock().unwrap().take() {
+                    f(None);
+                }
+            }
+        });
+    }
+
+    pub fn cookies(app: &AppHandle, label: &str, url: &str) -> Vec<(String, String)> {
+        let (label, url) = (label.to_string(), url.to_string());
+        on_main(app, move || {
+            let mut out = Vec::new();
+            with_page(&label, |w| {
+                if let Ok(list) = w.cookies_for_url(&url) {
+                    out = list.iter().map(|c| (c.name().to_string(), c.value().to_string())).collect();
+                }
+            });
+            out
+        })
+        .unwrap_or_default()
+    }
 }
 
 #[cfg(not(windows))]
@@ -237,7 +288,9 @@ mod engine {
     //! into that layer and placed exactly over the shell's content area.
     use super::{PageEvent, PageSpec};
     use gtk::prelude::*;
+    use javascriptcore::ValueExt;
     use std::cell::RefCell;
+    use webkit2gtk::WebViewExt;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -255,7 +308,7 @@ mod engine {
     thread_local! {
         /// Main thread only: the layer pages live in, and each page's widget.
         static LAYER: RefCell<Option<gtk::Fixed>> = const { RefCell::new(None) };
-        static WIDGETS: RefCell<HashMap<String, gtk::Widget>> = RefCell::new(HashMap::new());
+        static WIDGETS: RefCell<HashMap<String, webkit2gtk::WebView>> = RefCell::new(HashMap::new());
     }
 
     /// Wraps the shell webview in an overlay with a free-positioning layer for the pages.
@@ -303,7 +356,7 @@ mod engine {
             .map_err(|e| e.to_string())?;
         let label = spec.label.clone();
         let _ = webview.with_webview(move |platform| {
-            let widget: gtk::Widget = platform.inner().upcast();
+            let widget = platform.inner();
             LAYER.with(|layer| {
                 if let Some(layer) = layer.borrow().as_ref() {
                     if let Some(parent) = widget.parent().and_then(|p| p.downcast::<gtk::Container>().ok()) {
@@ -407,5 +460,26 @@ mod engine {
                 }
             })
         });
+    }
+
+    pub fn run_script(app: &AppHandle, label: &str, js: &str, done: impl FnOnce(Option<String>) + Send + 'static) {
+        let (label, js) = (label.to_string(), js.to_string());
+        let _ = app.run_on_main_thread(move || {
+            let view = WIDGETS.with(|w| w.borrow().get(&label).cloned());
+            match view {
+                Some(view) => view.evaluate_javascript(&js, None, None, None::<&gtk::gio::Cancellable>, move |result| {
+                    done(result.ok().map(|value| value.to_str().to_string()));
+                }),
+                None => done(None),
+            }
+        });
+    }
+
+    pub fn cookies(app: &AppHandle, label: &str, url: &str) -> Vec<(String, String)> {
+        let (Some(webview), Ok(url)) = (app.get_webview(label), Url::parse(url)) else { return Vec::new() };
+        webview
+            .cookies_for_url(url)
+            .map(|list| list.iter().map(|c| (c.name().to_string(), c.value().to_string())).collect())
+            .unwrap_or_default()
     }
 }

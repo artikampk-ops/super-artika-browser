@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auth;
+mod notify;
 mod pages;
 mod team;
 
@@ -69,6 +70,7 @@ struct AppState {
     vault: Vault,
     session: Mutex<Session>,
     pages: Mutex<Pages>,
+    inbox: Mutex<notify::Inbox>,
 }
 
 #[derive(Clone, Serialize)]
@@ -203,10 +205,18 @@ fn create_page(app: &AppHandle, tab_id: u64, label: &str, url: &str) -> Result<(
 fn page_events(app: AppHandle) -> pages::Events {
     Arc::new(move |event| match event {
         pages::PageEvent::Changed { label, url, title } => {
-            let changed = app.state::<AppState>().pages.lock().unwrap().tabs.update(&label, url.as_deref(), title.as_deref());
+            let (changed, key) = {
+                let state = app.state::<AppState>();
+                let mut p = state.pages.lock().unwrap();
+                let changed = p.tabs.update(&label, url.as_deref(), title.as_deref());
+                (changed, p.tabs.by_label(&label).map(|t| t.key.clone()))
+            };
             if changed {
                 emit_pages(&app);
                 save_tabs(&app, false);
+            }
+            if let (Some(title), Some(key)) = (title, key) {
+                notify::title_changed(&app, &key, &title);
             }
         }
         pages::PageEvent::NewWindow { label, url } => {
@@ -320,7 +330,7 @@ fn restore_tabs(app: &AppHandle, view: &SessionView) {
         let url_ok = Url::parse(&tab.url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
         if assigned && url_ok {
             let key = profile_key(&tab.kind, view.user.id, tab.profile);
-            p.tabs.add(&key, &tab.kind, tab.profile, view.user.id, &tab.url, &tab.title);
+            p.tabs.restore(&key, &tab.kind, tab.profile, view.user.id, &tab.url, &tab.title, tab.last_used);
         }
     }
     drop(p);
@@ -386,6 +396,8 @@ fn sign_out_locally(app: &AppHandle, reason: Option<&str>) {
         s.current = None;
         s.viewed.clear();
     }
+    state.inbox.lock().unwrap().clear_all();
+    let _ = app.emit("inbox", state.inbox.lock().unwrap().view());
     for label in changes.close {
         pages::close(app, &label);
     }
@@ -594,7 +606,7 @@ fn main() {
     tauri::Builder::default()
         .setup(move |app| {
             let vault = Vault::open(data_dir(app.handle()).join("vault"))?;
-            app.manage(AppState { api: tokio::sync::Mutex::new(api), vault, session: Mutex::new(Session::default()), pages: Mutex::new(Pages::default()) });
+            app.manage(AppState { api: tokio::sync::Mutex::new(api), vault, session: Mutex::new(Session::default()), pages: Mutex::new(Pages::default()), inbox: Mutex::new(notify::Inbox::default()) });
 
             let window = WindowBuilder::new(app, "main").title("Super ARTIKA").inner_size(1280.0, 800.0).min_inner_size(900.0, 600.0).maximized(true).build()?;
             #[allow(unused_mut)]
@@ -622,6 +634,7 @@ fn main() {
                 _ => {}
             });
             start_maintenance_check(app.handle().clone());
+            notify::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -637,6 +650,10 @@ fn main() {
             cycle_tab,
             navigate,
             page_action,
+            notify::inbox,
+            notify::inbox_read,
+            notify::inbox_dismiss,
+            notify::inbox_clear,
             team::team_users,
             team::admin_data,
             team::user_workspace,

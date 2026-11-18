@@ -4,6 +4,7 @@
 //   node cdp.cjs shot <urlPart> <file.png>
 //   node cdp.cjs login <username-env-key> <password-env-key>
 //   node cdp.cjs click "<button text>"   (first shell button whose text contains it)
+//   node cdp.cjs key <urlPart> ctrl+t    (real key press in that page: ctrl/shift + letter, digit, Tab, F5)
 const fs = require('fs');
 const path = require('path');
 
@@ -44,6 +45,18 @@ const [cmd, a, b] = process.argv.slice(2);
   if (cmd === 'list') console.log((await targets()).map(t => `${t.type} ${t.url} ${t.title}`).join('\n'));
   else if (cmd === 'eval') console.log(JSON.stringify(await evaluate(a, b)));
   else if (cmd === 'shot') console.log(await shot(a, b));
+  else if (cmd === 'key') {
+    const parts = b.split('+');
+    const name = parts.pop();
+    const mods = (parts.includes('alt') ? 1 : 0) | (parts.includes('ctrl') ? 2 : 0) | (parts.includes('shift') ? 8 : 0);
+    const special = { Tab: [9, 'Tab'], F5: [116, 'F5'] }[name];
+    const vk = special ? special[0] : name.toUpperCase().charCodeAt(0);
+    const code = special ? special[1] : /d/.test(name) ? 'Digit' + name : 'Key' + name.toUpperCase();
+    const s = await session(a);
+    for (const type of ['rawKeyDown', 'keyUp']) await s.send('Input.dispatchKeyEvent', { type, modifiers: mods, key: name, code, windowsVirtualKeyCode: vk });
+    s.close();
+    console.log('pressed', b, 'in', a);
+  }
   else if (cmd === 'click') {
     const js = `(() => { const b = [...document.querySelectorAll('button')].find(b => b.innerText.trim().includes(${JSON.stringify(a)})); if (!b) return 'not found'; b.click(); return 'clicked ' + b.innerText.trim(); })()`;
     console.log(await evaluate('tauri.localhost', js));

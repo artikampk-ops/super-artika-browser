@@ -26,7 +26,8 @@ pub struct Tab {
     /// The webview label while live.
     #[serde(skip)]
     pub label: Option<String>,
-    #[serde(skip)]
+    /// Order of use (higher = more recent); kept when tabs are saved and restored.
+    #[serde(default)]
     pub last_used: u64,
 }
 
@@ -92,6 +93,16 @@ impl Tabs {
         let id = self.next_id;
         self.next_id += 1;
         self.tabs.push(Tab { id, key: key.into(), kind: kind.into(), profile, owner, url: url.into(), title: title.into(), label: None, last_used: 0 });
+        id
+    }
+
+    /// Adds a saved tab back, suspended, keeping its order of use.
+    pub fn restore(&mut self, key: &str, kind: &str, profile: i64, owner: i64, url: &str, title: &str, last_used: u64) -> u64 {
+        let id = self.add(key, kind, profile, owner, url, title);
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.last_used = last_used;
+        }
+        self.clock = self.clock.max(last_used);
         id
     }
 
@@ -330,6 +341,18 @@ mod tests {
         assert_eq!(t.active_id(), None);
         assert_eq!(t.all().iter().map(|t| t.id).collect::<Vec<_>>(), vec![a]);
         let _ = b;
+    }
+
+    #[test]
+    fn restored_tabs_keep_their_order_of_use() {
+        let mut t = Tabs::new(3);
+        let first = t.restore("x-u1-p1", "x", 1, 1, "https://x.com/messages", "Messages", 7);
+        let _second = t.restore("x-u1-p1", "x", 1, 1, "https://x.com/home", "Home", 3);
+        assert_eq!(t.live_count(), 0);
+        let (shown, ch) = t.open_profile("x-u1-p1", "x", 1, 1, "https://x.com/home");
+        assert_eq!(shown, first, "the tab used last before the restart");
+        assert_eq!(ch.create[0].2, "https://x.com/messages");
+        assert!(t.get(first).unwrap().last_used > 7);
     }
 
     #[test]

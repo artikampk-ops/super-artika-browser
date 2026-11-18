@@ -1,6 +1,6 @@
 [package]
 name = "super-artika"
-version = "0.4.0"
+version = "0.5.0"
 description = "Super ARTIKA Browser"
 edition = "2021"
 publish = false
@@ -15,6 +15,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 tokio = { version = "1", features = ["sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 artika-api = { path = "../../crates/api" }
 artika-policy = { path = "../../crates/policy" }
 artika-store = { path = "../../crates/store" }
@@ -28,6 +29,8 @@ wry = "0.57"
 # Linux: pages are placed with GTK directly (Tauri stacks child webviews). Same gtk as tauri.
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+webkit2gtk = { version = "2.0", features = ["v2_40"] }
+javascriptcore-rs = "=1.1"
 
 [profile.release]
 codegen-units = 1

@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, errorText, events, pageKey, type DirectoryUser, type PageKind, type PagesView, type SessionView, type Workspace as WorkspaceData } from './api';
+  import { api, errorText, events, pageKey, type DirectoryUser, type InboxView, type Notice, type PageKind, type PagesView, type SessionView, type Workspace as WorkspaceData } from './api';
   import Home from './Home.svelte';
+  import Inbox from './Inbox.svelte';
   import Icon from './Icon.svelte';
   import Logo from './Logo.svelte';
   import People from './People.svelte';
@@ -11,11 +12,13 @@
 
   let { session, version, online, onSignOut }: { session: SessionView; version: string; online: boolean; onSignOut: () => void } = $props();
 
-  type View = 'home' | 'people' | 'profiles';
+  type View = 'home' | 'people' | 'profiles' | 'inbox';
   let view = $state<View>('home');
   let pages = $state<PagesView>({ active: null, tabs: [] });
   let address: HTMLInputElement | undefined = $state();
   let typed = $state<string | null>(null);
+  let inbox = $state<InboxView>({ items: [], counts: {} });
+  const unreadNotices = $derived(inbox.items.filter(n => !n.read).length);
   let content: HTMLElement | undefined = $state();
   let error = $state<string | null>(null);
   let opening = $state<string | null>(null);
@@ -88,6 +91,17 @@
     address.select();
   }
 
+  function profileName(n: Notice) {
+    if (n.owner === me.id) return entries.find(e => e.kind === n.kind && e.id === n.profile)?.name ?? 'Profile';
+    const o = others[n.owner];
+    const name = n.kind === 'x' ? o?.workspace.profiles.find(x => x.id === n.profile)?.name : o?.workspace.discord_accounts.find(a => a.id === n.profile)?.name;
+    return `${name ?? 'Profile'} · ${o?.name ?? 'team'}`;
+  }
+
+  function openNotice(n: Notice) {
+    void open(n.kind, n.profile, n.owner === me.id ? undefined : n.owner);
+  }
+
   function shortcut(name: string) {
     if (name === 'home') void show('home');
     else if (name === 'address') focusAddress();
@@ -135,7 +149,8 @@
     if (content) observer.observe(content);
     window.addEventListener('resize', reportBounds);
     reportBounds();
-    const unlisten = [events.pages(v => (pages = v)), events.shortcut(shortcut)];
+    const unlisten = [events.pages(v => (pages = v)), events.shortcut(shortcut), events.inbox(v => (inbox = v))];
+    void api.inbox().then(v => (inbox = v));
     // The same shortcuts as inside the pages (inject.js), while the shell has the keyboard.
     const onKey = (e: KeyboardEvent) => {
       const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
@@ -179,6 +194,7 @@
         <button class="item" class:on={activeKey === key} onclick={() => open(entry.kind, entry.id)} title={i < 9 ? `Ctrl+${i + 1}` : ''}>
           <span class="dot {entry.kind}"><Icon name={entry.kind === 'x' ? 'x' : 'discord'} size={12} /></span>
           <span class="label">{entry.name}</span>
+          {#if inbox.counts[key]}<span class="count" title="Unread">{inbox.counts[key] > 99 ? '99+' : inbox.counts[key]}</span>{/if}
           {#if opening === key}<span class="muted small">…</span>{:else if liveKeys.includes(key)}<span class="live" title="Loaded"></span>{/if}
         </button>
       {/each}
@@ -217,7 +233,7 @@
           <button class="icon-btn new" onclick={() => run(() => api.newTab())} aria-label="New tab" title="New tab (Ctrl+T)"><Icon name="plus" size={16} /></button>
         </div>
       {:else}
-        <strong class="screen">{view === 'people' ? 'People' : view === 'profiles' ? 'X profiles' : 'Home'}</strong>
+        <strong class="screen">{({ people: 'People', profiles: 'X profiles', inbox: 'Notifications', home: 'Home' })[view]}</strong>
       {/if}
     </div>
     <div class="toolbar">
@@ -230,6 +246,9 @@
       </form>
       {#if !online}<span class="chip warn">Offline · retrying</span>{/if}
       {#if error}<span class="chip warn" title={error}>{error}</span>{/if}
+      <button class="icon-btn bell" class:on={!activeTab && view === 'inbox'} onclick={() => show('inbox')} aria-label="Notifications" title="Notifications">
+        <Icon name="bell" />{#if unreadNotices}<span class="badge">{unreadNotices > 99 ? '99+' : unreadNotices}</span>{/if}
+      </button>
     </div>
     <div class="content" bind:this={content}>
       {#if !pages.active}
@@ -237,6 +256,8 @@
           <People {session} liveKeys={openKeys} onOpen={openForPerson} />
         {:else if view === 'profiles' && showProfiles}
           <Profiles />
+        {:else if view === 'inbox'}
+          <Inbox {inbox} {profileName} onOpen={openNotice} />
         {:else}
           <Home {session} liveKeys={openKeys} onOpen={open} />
         {/if}
@@ -262,6 +283,10 @@
   .dot.x { background: #111; }
   .dot.discord { background: #5865f2; }
   .live { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+  .count { flex: none; min-width: 20px; height: 18px; padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-size: 11px; font-weight: 700; display: grid; place-items: center; }
+  .bell { position: relative; }
+  .bell.on { color: var(--accent); background: var(--accent-soft); }
+  .badge { position: absolute; top: 2px; right: 0; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-size: 10px; font-weight: 700; display: grid; place-items: center; }
   .me { display: flex; align-items: center; gap: 4px; border-top: 1px solid var(--line); padding: 12px 4px 0; }
   .who { flex: 1; display: grid; min-width: 0; padding-left: 6px; }
   .who strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
