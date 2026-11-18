@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api, errorText, events, pageKey, type DirectoryUser, type PageKind, type SessionView, type TransferProgress, type Workspace } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import LoginDialog from './LoginDialog.svelte';
   import Icon from './Icon.svelte';
   import PersonForm from './PersonForm.svelte';
   import TextDialog from './TextDialog.svelte';
@@ -18,6 +19,13 @@
 
   const me = $derived(session.user);
   const admin = $derived(isAdmin(me.role));
+  const superAdmin = $derived(me.role === 'super_admin');
+  // Super admins: which profiles have a saved login, and whether sends include them.
+  let saved = $state<string[]>([]);
+  let includeLogins = $state(false);
+  async function loadSaved() {
+    if (superAdmin) saved = (await api.savedLogins().catch(() => [])).map(l => `${l.service}-${l.profile}`);
+  }
 
   let people = $state<DirectoryUser[]>([]);
   let loaded = $state(false);
@@ -37,7 +45,7 @@
     sending = `${kind}-${profile}`;
     sendError = null;
     try {
-      const r = await api.sendSession(kind, p.id, profile);
+      const r = await api.sendSession(kind, p.id, profile, includeLogins && saved.includes(`${kind}-${profile}`));
       done(`Sent “${name}” to ${r.devices} ${r.devices === 1 ? 'device' : 'devices'}.`);
     } catch (e) {
       sendError = `${name}: ${errorText(e)}`;
@@ -52,7 +60,7 @@
     progress = { done: 0, total: 0, sent: 0, failed: [] };
     const stop = await events.transferProgress(v => (progress = v));
     try {
-      const r = await api.sendAllSessions(p.id);
+      const r = await api.sendAllSessions(p.id, includeLogins);
       done(`Sent ${r.sent} of ${r.total} sign-ins for ${displayName(p)}.`);
       if (r.failed.length) sendError = r.failed.join(' · ');
     } catch (e) {
@@ -68,7 +76,8 @@
     | { kind: 'person'; editing: DirectoryUser | null }
     | { kind: 'password'; target: DirectoryUser }
     | { kind: 'confirm'; title: string; text: string; label: string; danger: boolean; run: () => Promise<void> }
-    | { kind: 'name'; title: string; label: string; value: string; submit: string; run: (v: string) => Promise<void> };
+    | { kind: 'name'; title: string; label: string; value: string; submit: string; run: (v: string) => Promise<void> }
+    | { kind: 'login'; service: PageKind; profile: number; name: string };
   let dialog = $state<Dialog | null>(null);
 
   const byId = $derived(new Map(people.map(p => [p.id, p])));
@@ -228,6 +237,7 @@
   }
 
   onMount(() => {
+    void loadSaved();
     void load().then(() => {
       const first = people.find(p => p.id === me.id);
       if (first && !admin) void select(first);
@@ -319,6 +329,7 @@
           <h3>{p.id === me.id ? 'Your workspace' : 'Workspace'}</h3>
           {#if admin}
             <div class="tools">
+              {#if superAdmin}<label class="inc" title="Send each profile's saved login with its sign-in, so the person's PC can sign in again by itself"><input type="checkbox" bind:checked={includeLogins} /> With saved logins</label>{/if}
               <button class="btn small" disabled={!!sending} onclick={() => sendAll(p)} title="Send every profile signed in on this PC to {displayName(p)}’s devices"><Icon name="send" size={15} /> {sending === 'all' && progress ? `Sending ${progress.done}/${progress.total}…` : 'Send all sign-ins'}</button>
               <button class="btn small" onclick={() => addProfile(p)}><Icon name="plus" size={15} /> X profile</button>
               <button class="btn small" onclick={() => discordName(p, null)}><Icon name="plus" size={15} /> Discord</button>
@@ -340,6 +351,7 @@
                 {#if liveKeys.includes(pageKey(p.id, 'x', x.id))}<span class="chip accent">Open</span>{/if}
                 {#if admin}
                   <button class="icon-btn" title="Send this sign-in to {displayName(p)}’s devices" aria-label="Send {x.name}" disabled={!!sending} onclick={() => send('x', x.id, x.name, p)}><Icon name={sending === `x-${x.id}` ? 'reload' : 'send'} size={15} /></button>
+                  {#if superAdmin}<button class="icon-btn" class:has={saved.includes(`x-${x.id}`)} title={saved.includes(`x-${x.id}`) ? 'Update the saved login' : 'Save this profile’s X login'} aria-label="Saved login for {x.name}" onclick={() => (dialog = { kind: 'login', service: 'x', profile: x.id, name: x.name })}><Icon name="key" size={15} /></button>{/if}
                   <button class="icon-btn" title="Rename" aria-label="Rename {x.name}" onclick={() => renameProfile(x.id, x.name)}><Icon name="edit" size={15} /></button>
                   <button class="icon-btn" title="Remove from {displayName(p)}" aria-label="Remove {x.name}" onclick={() => unassignProfile(p, x.id, x.name)}><Icon name="trash" size={15} /></button>
                 {/if}
@@ -354,6 +366,7 @@
                 {#if admin}
                   <button class="icon-btn" title="Send this sign-in to {displayName(p)}’s devices" aria-label="Send {d.name}" disabled={!!sending} onclick={() => send('discord', d.id, d.name, p)}><Icon name={sending === `discord-${d.id}` ? 'reload' : 'send'} size={15} /></button>
                 {/if}
+                {#if superAdmin && d.id !== 0}<button class="icon-btn" class:has={saved.includes(`discord-${d.id}`)} title={saved.includes(`discord-${d.id}`) ? 'Update the saved login' : 'Save this Discord login'} aria-label="Saved login for {d.name}" onclick={() => (dialog = { kind: 'login', service: 'discord', profile: d.id, name: d.name })}><Icon name="key" size={15} /></button>{/if}
                 {#if admin && d.id !== 0}
                   <button class="icon-btn" title="Rename" aria-label="Rename {d.name}" onclick={() => discordName(p, d.id, d.name)}><Icon name="edit" size={15} /></button>
                   <button class="icon-btn" title="Remove" aria-label="Remove {d.name}" onclick={() => removeDiscord(p, d.id, d.name)}><Icon name="trash" size={15} /></button>
@@ -380,6 +393,10 @@
     onSubmit={async password => { await api.userAction({ action: 'reset-password', user_id: target.id, password }); done(`Password reset for ${displayName(target)}.`); }} />
 {:else if dialog?.kind === 'confirm'}
   <ConfirmDialog title={dialog.title} text={dialog.text} confirmLabel={dialog.label} danger={dialog.danger} onConfirm={dialog.run} onClose={() => (dialog = null)} />
+{:else if dialog?.kind === 'login'}
+  {@const target = dialog}
+  <LoginDialog title="Saved login for {target.name}" onClose={() => (dialog = null)}
+    onSubmit={async (username, password) => { await api.saveLogin(target.service, target.profile, username, password); await loadSaved(); done(`Login saved for “${target.name}”.`); }} />
 {:else if dialog?.kind === 'name'}
   <TextDialog title={dialog.title} label={dialog.label} value={dialog.value} submitLabel={dialog.submit} onSubmit={dialog.run} onClose={() => (dialog = null)} />
 {/if}
@@ -419,6 +436,9 @@
   .items li:hover { background: var(--hover); }
   .items .nm { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .send-error { margin-bottom: 10px; }
+  .inc { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .inc input { accent-color: var(--accent); }
+  .icon-btn.has { color: var(--accent); }
   .dot { flex: none; width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center; color: #fff; }
   .dot.x { background: #111; }
   .dot.discord { background: #5865f2; }

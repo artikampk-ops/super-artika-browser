@@ -8,6 +8,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auth;
+mod idmanager;
+mod logins;
 mod notify;
 mod pages;
 mod team;
@@ -28,6 +30,8 @@ use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, We
 use url::Url;
 
 const INJECT: &str = include_str!("inject.js");
+/// 1.3.14's X mass-unfollow tool (paced queue + panel on your own Following list).
+const X_UNFOLLOW: [&str; 2] = [include_str!("x-unfollow/queue.js"), include_str!("x-unfollow/content.js")];
 /// How many tabs stay loaded; older ones are suspended (they stay signed in).
 const LIVE_PAGE_BUDGET: usize = 3;
 const MAINTENANCE_CHECK: Duration = Duration::from_secs(15);
@@ -41,7 +45,7 @@ pub fn data_dir(app: &AppHandle) -> PathBuf {
 }
 
 #[derive(Clone, Serialize)]
-struct SessionView {
+pub(crate) struct SessionView {
     user: User,
     workspace: Workspace,
 }
@@ -185,7 +189,17 @@ fn create_page(app: &AppHandle, tab_id: u64, label: &str, url: &str) -> Result<(
         label: label.to_string(),
         url,
         data_dir: data_dir(app).join("profiles").join(&tab.key),
-        init_script: INJECT.replacen("\"__ARTIKA_ROLE__\";", &format!("{};", serde_json::to_string(&role).unwrap()), 1),
+        init_script: {
+            let mut script = INJECT.replacen("\"__ARTIKA_ROLE__\";", &format!("{};", serde_json::to_string(&role).unwrap()), 1);
+            if tab.kind == "x" {
+                for part in X_UNFOLLOW {
+                    script.push('
+');
+                    script.push_str(part);
+                }
+            }
+            script
+        },
         events: page_events(app.clone()),
     };
     pages::create(app, spec, move |url| {
@@ -639,6 +653,7 @@ fn main() {
             notify::start(app.handle().clone());
             transfer::start(app.handle().clone());
             upkeep::start(app.handle().clone());
+            idmanager::register_shortcut(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -660,6 +675,15 @@ fn main() {
             notify::inbox_clear,
             transfer::send_session,
             upkeep::run_booster,
+            idmanager::toggle_id_manager,
+            idmanager::focus_main,
+            idmanager::current_view,
+            idmanager::close_profile,
+            idmanager::pages_view,
+            logins::list_saved_logins,
+            logins::reveal_saved_login,
+            logins::save_login,
+            logins::forget_login,
             upkeep::report_activity,
             transfer::send_all_sessions,
             team::team_users,

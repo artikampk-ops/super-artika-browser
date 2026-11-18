@@ -41,3 +41,5 @@ jobs:
 
       - name: Test crates
         run: cargo test --workspace --no-fail-fast
+      - name: Page script tests (X mass unfollow queue)
+        run: node --test app/src-tauri/src/x-unfollow/queue.test.cjs

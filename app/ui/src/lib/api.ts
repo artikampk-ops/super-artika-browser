@@ -134,6 +134,13 @@ export interface InboxView {
   counts: Record<string, number>;
 }
 
+/** A super admin's saved X/Discord login (the password is only revealed on request). */
+export interface SavedLogin {
+  service: PageKind;
+  profile: number;
+  username: string;
+}
+
 export interface TransferProgress {
   done: number;
   total: number;
@@ -161,11 +168,20 @@ export const api = {
   inboxDismiss: (id: number) => invoke<void>('inbox_dismiss', { id }),
   inboxClear: () => invoke<void>('inbox_clear'),
   /** Admins: send a profile's sign-in (as stored on this PC) to the person's devices. */
-  sendSession: (kind: PageKind, owner: number, profile: number) => invoke<{ devices: number }>('send_session', { kind, owner, profile }),
+  sendSession: (kind: PageKind, owner: number, profile: number, withLogin = false) => invoke<{ devices: number }>('send_session', { kind, owner, profile, withLogin }),
   /** Signs out, then clears caches and non-X/Discord cookies in every profile. */
   runBooster: () => invoke<{ profiles: number; failed: number; cookies_removed: number }>('run_booster'),
   reportActivity: () => invoke<void>('report_activity'),
-  sendAllSessions: (owner: number) => invoke<TransferProgress>('send_all_sessions', { owner }),
+  sendAllSessions: (owner: number, withLogin = false) => invoke<TransferProgress>('send_all_sessions', { owner, withLogin }),
+  savedLogins: () => invoke<SavedLogin[]>('list_saved_logins'),
+  revealSavedLogin: (service: PageKind, profile: number) => invoke<string>('reveal_saved_login', { service, profile }),
+  saveLogin: (service: PageKind, profile: number, username: string, password: string) => invoke<void>('save_login', { service, profile, username, password }),
+  forgetLogin: (service: PageKind, profile: number) => invoke<void>('forget_login', { service, profile }),
+  toggleIdManager: () => invoke<void>('toggle_id_manager'),
+  focusMain: () => invoke<void>('focus_main'),
+  currentView: () => invoke<SessionView | null>('current_view'),
+  closeProfile: (key: string) => invoke<void>('close_profile', { key }),
+  pagesView: () => invoke<void>('pages_view'),
   teamUsers: () => invoke<DirectoryUser[]>('team_users'),
   adminData: () => invoke<AdminData>('admin_data'),
   userWorkspace: (userId: number) => invoke<Workspace>('user_workspace', { userId }),

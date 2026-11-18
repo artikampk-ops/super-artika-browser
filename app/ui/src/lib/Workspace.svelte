@@ -8,13 +8,14 @@
   import Logo from './Logo.svelte';
   import People from './People.svelte';
   import Profiles from './Profiles.svelte';
+  import SavedLogins from './SavedLogins.svelte';
   import ThemeSwitch from './ThemeSwitch.svelte';
   import { canManage, displayName, isAdmin, roleLabel } from './roles';
 
   let { session, version, online, onSignOut, onBoost }: { session: SessionView; version: string; online: boolean; onSignOut: () => void; onBoost: () => Promise<void> } = $props();
   let boostAsk = $state(false);
 
-  type View = 'home' | 'people' | 'profiles' | 'inbox';
+  type View = 'home' | 'people' | 'profiles' | 'inbox' | 'logins';
   let view = $state<View>('home');
   let pages = $state<PagesView>({ active: null, tabs: [] });
   let address: HTMLInputElement | undefined = $state();
@@ -30,6 +31,7 @@
   const me = $derived(session.user);
   const showPeople = $derived(isAdmin(me.role) || canManage(me.role));
   const showProfiles = $derived(isAdmin(me.role));
+  const showLogins = $derived(me.role === 'super_admin');
   const discord = $derived(session.workspace.discord_accounts.length ? session.workspace.discord_accounts : [{ id: 0, user_id: me.id, name: 'Discord' }]);
   const entries = $derived([
     ...session.workspace.profiles.map(p => ({ kind: 'x' as PageKind, id: p.id, name: p.name })),
@@ -188,6 +190,7 @@
       <button class="item" class:on={!pages.active && view === 'home'} onclick={() => show('home')}><Icon name="home" /> Home</button>
       {#if showPeople}<button class="item" class:on={!pages.active && view === 'people'} onclick={() => show('people')}><Icon name="users" /> People</button>{/if}
       {#if showProfiles}<button class="item" class:on={!pages.active && view === 'profiles'} onclick={() => show('profiles')}><Icon name="layers" /> X profiles</button>{/if}
+      {#if showLogins}<button class="item" class:on={!pages.active && view === 'logins'} onclick={() => show('logins')}><Icon name="key" /> Saved logins</button>{/if}
     </div>
     <div class="list">
       <div class="group">My profiles</div>
@@ -235,7 +238,7 @@
           <button class="icon-btn new" onclick={() => run(() => api.newTab())} aria-label="New tab" title="New tab (Ctrl+T)"><Icon name="plus" size={16} /></button>
         </div>
       {:else}
-        <strong class="screen">{({ people: 'People', profiles: 'X profiles', inbox: 'Notifications', home: 'Home' })[view]}</strong>
+        <strong class="screen">{({ people: 'People', profiles: 'X profiles', inbox: 'Notifications', logins: 'Saved logins', home: 'Home' })[view]}</strong>
       {/if}
     </div>
     <div class="toolbar">
@@ -259,6 +262,8 @@
           <People {session} liveKeys={openKeys} onOpen={openForPerson} />
         {:else if view === 'profiles' && showProfiles}
           <Profiles />
+        {:else if view === 'logins' && showLogins}
+          <SavedLogins />
         {:else if view === 'inbox'}
           <Inbox {inbox} {profileName} onOpen={openNotice} />
         {:else}

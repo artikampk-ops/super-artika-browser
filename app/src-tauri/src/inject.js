@@ -20,6 +20,13 @@
   // Discord removes its token from localStorage while it runs; the token its own API
   // requests carry is kept here so an admin can send this sign-in (as 1.3.14 did).
   let discordToken = null;
+  // A received login for this profile, handed over by the app while its login page shows.
+  let provided = null;
+  const provideLogin = (service, username, password) => {
+    if (typeof username !== 'string' || typeof password !== 'string') return 'no';
+    provided = { service, username, password };
+    return 'ok';
+  };
   // Last keyboard/mouse input, for idle logout (ARTIKA_IDLE_LOGOUT_MINUTES).
   let lastInput = Date.now();
   for (const type of ['keydown', 'pointerdown', 'mousedown', 'wheel', 'touchstart', 'mousemove']) {
@@ -35,7 +42,7 @@
     if (events.length > 200) events.shift();
   };
   Object.defineProperty(window, '__artikaSite', {
-    value: Object.freeze({ drain: () => events.splice(0, events.length), engine: navigator.userAgent, discordToken: () => discordToken, lastInput: () => lastInput }),
+    value: Object.freeze({ drain: () => events.splice(0, events.length), engine: navigator.userAgent, discordToken: () => discordToken, lastInput: () => lastInput, provideLogin }),
     configurable: false, enumerable: false, writable: false,
   });
   push('injected', { ua: navigator.userAgent });
@@ -144,6 +151,45 @@
     const count = match ? Number(match[1]) : 0;
     if (count !== lastCount) { lastCount = count; push('badge', { count, title: document.title.slice(0, 80) }); }
   }, 4000);
+
+  // ---- login autofill (as 1.3.14 workspace-input-preload.js) ----
+  // Only the named service's top-level login form, each step once, only with a login the
+  // app provided for this profile.
+  const loginService = () => {
+    if (location.origin === 'https://discord.com' && location.pathname === '/login') return 'discord';
+    if (location.origin === 'https://x.com' && ['/login', '/i/flow/login'].includes(location.pathname)) return 'x';
+    return null;
+  };
+  const completed = new Set();
+  let lastService = null;
+  setInterval(() => {
+    try {
+      const service = loginService();
+      if (service !== lastService) { lastService = service; completed.clear(); }
+      if (!service || !provided || provided.service !== service) return;
+      const identifier = document.querySelector(service === 'discord' ? 'input[name="email"]' : 'input[autocomplete="username"]');
+      const password = document.querySelector('input[type="password"]');
+      const step = password ? 'password' : 'username';
+      if (completed.has(step) || (!identifier && !password) || (service === 'discord' && (!identifier || !password))) return;
+      if (service === 'x' && password && !completed.has('username')) return;
+      const field = password || identifier;
+      if (!field.isConnected || (identifier && identifier.value && identifier.value !== provided.username) || (password && password.value)) return;
+      const fill = (input, value) => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      if (identifier) fill(identifier, provided.username);
+      if (password) fill(password, provided.password);
+      completed.add(step);
+      if (service === 'discord') { if (field.form) field.form.requestSubmit(); }
+      else {
+        const caption = password ? 'log in' : 'next';
+        const button = [...document.querySelectorAll('button,[role="button"]')].find(b => b.textContent.trim().toLowerCase() === caption);
+        if (button) button.click();
+      }
+    } catch { /* the page changed under us */ }
+  }, 1000);
 
   // ---- ARTIKA shortcuts while a page has the keyboard ----
   // The page can't call the app, so a shortcut is sent as a pop-up request to

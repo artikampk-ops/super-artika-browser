@@ -202,6 +202,9 @@ fn show_again(app: &AppHandle, tab: Option<u64>) {
 #[derive(Deserialize)]
 struct XPayload {
     cookies: Vec<PageCookie>,
+    /// A super admin's saved login, sent along on request.
+    #[serde(default)]
+    login: Option<crate::logins::Login>,
 }
 
 #[derive(Deserialize)]
@@ -211,10 +214,15 @@ struct DiscordPayload {
     token: String,
     #[serde(default)]
     cookies: Vec<PageCookie>,
+    #[serde(default)]
+    login: Option<crate::logins::Login>,
 }
 
 fn install_x(app: &AppHandle, key: &str, payload: XPayload) -> Result<bool, String> {
     validate(&payload.cookies, "x")?;
+    if let Some(login) = payload.login.clone() {
+        crate::logins::save_received(app, key, login);
+    }
     let incoming: Vec<PageCookie> = payload.cookies.into_iter().filter(not_expired).collect();
     let auth = incoming.iter().find(|c| c.name == "auth_token" && !c.value.is_empty()).cloned().ok_or("The received X sign-in has expired. Ask for a current one.")?;
     let changed = with_profile_page(app, key, "about:blank", false, |label| {
@@ -250,6 +258,9 @@ fn install_discord(app: &AppHandle, key: &str, payload: DiscordPayload) -> Resul
     }
     let token = validate_discord_token(&payload.token)?;
     validate(&payload.cookies, "discord")?;
+    if let Some(login) = payload.login.clone() {
+        crate::logins::save_received(app, key, login);
+    }
     match verify_discord(&token) {
         Check::Valid => {}
         Check::Rejected => return Err("Discord rejected this sign-in. Sign in again on the sending computer and resend it.".into()),
@@ -429,7 +440,8 @@ fn describe(e: ApiError) -> String {
     }
 }
 
-fn send_blocking(app: &AppHandle, kind: &str, owner: i64, profile: i64) -> Result<usize, String> {
+fn send_blocking(app: &AppHandle, kind: &str, owner: i64, profile: i64, with_login: bool) -> Result<usize, String> {
+    let login = if with_login { Some(crate::logins::source_login(app, kind, profile)?) } else { None };
     let key = profile_key(kind, owner, profile);
     let api = client(app);
     let me_is_admin = app.state::<AppState>().session.lock().unwrap().current.as_ref().is_some_and(|c| matches!(c.user.role.as_str(), "admin" | "super_admin"));
@@ -466,6 +478,10 @@ fn send_blocking(app: &AppHandle, kind: &str, owner: i64, profile: i64) -> Resul
     if recipients.is_empty() {
         return Err("Nobody can receive this yet: the person must sign in to ARTIKA once on their PC.".into());
     }
+    let mut payload = payload;
+    if let Some(login) = login {
+        payload["login"] = serde_json::to_value(login).map_err(|e| e.to_string())?;
+    }
     let mut sent = 0;
     for batch in recipients.chunks(MAX_BUNDLES_PER_REQUEST) {
         let mut bundles = Vec::with_capacity(batch.len());
@@ -481,12 +497,12 @@ fn send_blocking(app: &AppHandle, kind: &str, owner: i64, profile: i64) -> Resul
 
 /// Sends the sign-in of `owner`'s X profile or Discord account, as stored on this PC.
 #[tauri::command]
-pub async fn send_session(app: AppHandle, kind: String, owner: i64, profile: i64) -> Result<SendResult, String> {
+pub async fn send_session(app: AppHandle, kind: String, owner: i64, profile: i64, with_login: Option<bool>) -> Result<SendResult, String> {
     if kind != "x" && kind != "discord" {
         return Err("Unknown profile type".into());
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || drop(tx.send(send_blocking(&app, &kind, owner, profile))));
+    std::thread::spawn(move || drop(tx.send(send_blocking(&app, &kind, owner, profile, with_login.unwrap_or(false)))));
     let devices = rx.await.map_err(|_| "The send stopped.".to_string())??;
     Ok(SendResult { devices })
 }
@@ -502,7 +518,8 @@ pub struct BulkProgress {
 /// Sends every X profile and Discord account of `owner` that is signed in on this PC,
 /// reporting progress as "transfer-progress" events.
 #[tauri::command]
-pub async fn send_all_sessions(app: AppHandle, state: State<'_, AppState>, owner: i64) -> Result<BulkProgress, String> {
+pub async fn send_all_sessions(app: AppHandle, state: State<'_, AppState>, owner: i64, with_login: Option<bool>) -> Result<BulkProgress, String> {
+    let with_login = with_login.unwrap_or(false);
     let workspace = {
         let s = state.session.lock().unwrap();
         let view = s.current.as_ref().ok_or("Not signed in")?;
@@ -516,7 +533,7 @@ pub async fn send_all_sessions(app: AppHandle, state: State<'_, AppState>, owner
     std::thread::spawn(move || {
         let mut progress = BulkProgress { done: 0, total: jobs.len(), sent: 0, failed: Vec::new() };
         for (kind, profile, name) in jobs {
-            match send_blocking(&app, &kind, owner, profile) {
+            match send_blocking(&app, &kind, owner, profile, with_login) {
                 Ok(n) => progress.sent += usize::from(n > 0),
                 Err(e) => progress.failed.push(format!("{name}: {e}")),
             }

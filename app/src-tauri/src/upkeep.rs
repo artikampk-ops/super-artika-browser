@@ -250,6 +250,7 @@ pub fn start(app: AppHandle) {
                 continue;
             }
             let started = *signed_in_at.get_or_insert_with(now_ms);
+            crate::logins::offer_autofill(&app);
             if last_memory_check.elapsed() >= Duration::from_secs(60) {
                 last_memory_check = Instant::now();
                 adjust_budget(&app);
