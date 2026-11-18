@@ -7,6 +7,7 @@
 
 mod autotest;
 mod memory;
+mod pages;
 mod policy;
 mod xbadge;
 
@@ -16,7 +17,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::webview::{Cookie, WebviewBuilder};
+use tauri::webview::WebviewBuilder;
 use tauri::window::WindowBuilder;
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent};
 use url::Url;
@@ -139,40 +140,24 @@ fn relayout(app: &AppHandle) {
         let _ = shell.set_position(LogicalPosition::new(0.0, 0.0));
         let _ = shell.set_size(LogicalSize::new(size.width, shell_h));
     }
-    for (label, webview) in app.webviews() {
-        if !label.starts_with("p-") {
-            continue;
-        }
-        if !expanded && Some(&label) == active_label.as_ref() {
-            let _ = webview.set_position(LogicalPosition::new(0.0, SHELL_HEIGHT));
-            let _ = webview.set_size(LogicalSize::new(size.width, (size.height - SHELL_HEIGHT).max(100.0)));
-            let _ = webview.show();
-        } else {
-            let _ = webview.hide();
-        }
-    }
+    let shown = if expanded { None } else { active_label.as_deref() };
+    pages::layout(app, shown, 0.0, SHELL_HEIGHT, size.width, (size.height - SHELL_HEIGHT).max(100.0));
 }
 
-fn x_cookie_pairs(webview: &tauri::Webview) -> Vec<(String, String)> {
-    let url = Url::parse("https://x.com/").unwrap();
-    webview
-        .cookies_for_url(url)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| (c.name().to_string(), c.value().to_string()))
-        .collect()
+fn x_cookie_pairs(app: &AppHandle, label: &str) -> Vec<(String, String)> {
+    pages::cookies_for_url(app, label, "https://x.com/").unwrap_or_default()
 }
 
 /// Closes a live page. Its cookies and storage stay in its data directory.
 fn suspend_label(app: &AppHandle, key: &str, label: &str) {
-    if let Some(webview) = app.get_webview(label) {
+    if pages::exists(label) {
         if key.starts_with("x-") {
-            let cookies = x_cookie_pairs(&webview);
+            let cookies = x_cookie_pairs(app, label);
             if cookies.iter().any(|(n, _)| n == "auth_token") {
                 app.state::<Spike>().inner.lock().unwrap().cookie_cache.insert(key.to_string(), cookies);
             }
         }
-        let _ = webview.close();
+        pages::close(app, label);
     }
     emit(app, "suspended", Some(key), serde_json::json!({ "label": label }));
 }
@@ -227,17 +212,22 @@ pub(crate) fn open_profile_now(app: &AppHandle, key: &str) -> Result<(), String>
         suspend_label(&app, &old_key, &old_label);
     }
     if let Some(label) = create_label {
-        let window = app.get_window("main").ok_or("no main window")?;
         let dir = data_dir(&app).join("profiles").join(&key);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let nav_app = app.clone();
         let nav_key = key.clone();
         let nav_label = label.clone();
         let home: Url = def.home.parse().map_err(|e: url::ParseError| e.to_string())?;
-        let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(home))
-            .data_directory(dir)
-            .initialization_script(INJECT)
-            .on_navigation(move |url| {
+        let spec = pages::PageSpec {
+            key: key.clone(),
+            label: label.clone(),
+            url: home,
+            data_dir: dir,
+            user_agent: user_agent_for(&ua_mode),
+            init_script: INJECT,
+        };
+        let started = std::time::Instant::now();
+        pages::create(&app, spec, move |url| {
                 if policy::is_restricted_url(url) {
                     emit(&nav_app, "blocked-navigation", Some(nav_key.as_str()), serde_json::json!({ "url": url.as_str() }));
                     let fallback: Url = policy::fallback_for(url).parse().unwrap();
@@ -245,22 +235,18 @@ pub(crate) fn open_profile_now(app: &AppHandle, key: &str) -> Result<(), String>
                     let redirect_label = nav_label.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(50));
-                        if let Some(wv) = redirect_app.get_webview(&redirect_label) {
-                            let _ = wv.navigate(fallback);
-                        }
+                        let _ = pages::navigate(&redirect_app, &redirect_label, &fallback);
                     });
                     return false;
                 }
                 true
-            });
-        if let Some(ua) = user_agent_for(&ua_mode) {
-            builder = builder.user_agent(ua);
-        }
-        let started = std::time::Instant::now();
-        window
-            .add_child(builder, LogicalPosition::new(0.0, SHELL_HEIGHT), LogicalSize::new(800.0, 600.0))
-            .map_err(|e| e.to_string())?;
-        emit(&app, "created", Some(key.as_str()), serde_json::json!({ "label": label, "ms": started.elapsed().as_millis(), "ua": ua_mode }));
+            })
+            .inspect_err(|_| {
+                let state = app.state::<Spike>();
+                let mut g = state.inner.lock().unwrap();
+                g.live.retain(|l| l.label != label);
+            })?;
+        emit(&app, "created", Some(key.as_str()), serde_json::json!({ "label": label, "ms": started.elapsed().as_millis(), "ua": ua_mode, "shared": pages::shared_mode() }));
     }
     relayout(&app);
     Ok(())
@@ -343,51 +329,48 @@ fn set_shell_expanded(app: AppHandle, state: State<'_, Spike>, expanded: bool) {
     relayout(&app);
 }
 
-fn active_webview(app: &AppHandle) -> Result<(String, tauri::Webview), String> {
+fn active_page(app: &AppHandle) -> Result<(String, String), String> {
     let state = app.state::<Spike>();
     let g = state.inner.lock().unwrap();
     let key = g.active.clone().ok_or("no active profile")?;
     let label = g.live.iter().find(|l| l.key == key).map(|l| l.label.clone()).ok_or("active profile not live")?;
     drop(g);
-    let webview = app.get_webview(&label).ok_or("webview gone")?;
-    Ok((key, webview))
+    Ok((key, label))
 }
 
 #[tauri::command]
 async fn navigate_active(app: AppHandle, url: String) -> Result<(), String> {
-    let (_, webview) = active_webview(&app)?;
+    let (_, label) = active_page(&app)?;
     let url = if url.contains("://") { url } else { format!("https://{url}") };
-    webview.navigate(url.parse().map_err(|e: url::ParseError| e.to_string())?).map_err(|e| e.to_string())
+    let url: Url = url.parse().map_err(|e: url::ParseError| e.to_string())?;
+    if policy::is_restricted_url(&url) {
+        return Err("blocked by ARTIKA policy".into());
+    }
+    pages::navigate(&app, &label, &url)
 }
 
 #[tauri::command]
 async fn reload_active(app: AppHandle) -> Result<(), String> {
-    let (_, webview) = active_webview(&app)?;
-    webview.reload().map_err(|e| e.to_string())
+    let (_, label) = active_page(&app)?;
+    pages::reload(&app, &label)
 }
 
 /// Reads the active profile's cookie names (never values), then writes and re-reads a
 /// probe cookie. Proves per-profile cookie access, needed for session transfer and hand-over.
 #[tauri::command]
 async fn cookie_probe(app: AppHandle) -> Result<serde_json::Value, String> {
-    let (key, webview) = active_webview(&app)?;
+    let (key, label) = active_page(&app)?;
     let site = if key.starts_with("x-") { "https://x.com/" } else { "https://discord.com/" };
     let domain = if key.starts_with("x-") { ".x.com" } else { ".discord.com" };
-    let url = Url::parse(site).unwrap();
-    let before: Vec<String> = webview
-        .cookies_for_url(url.clone())
-        .map_err(|e| e.to_string())?
-        .iter()
-        .map(|c| c.name().to_string())
+    let before: Vec<String> = pages::cookies_for_url(&app, &label, site)
+        .ok_or("could not read cookies")?
+        .into_iter()
+        .map(|(name, _)| name)
         .collect();
-    let mut probe = Cookie::new("artika_m0_probe", now_secs().to_string());
-    probe.set_domain(domain);
-    probe.set_path("/");
-    probe.set_secure(true);
-    let set_result = webview.set_cookie(probe).map_err(|e| e.to_string());
-    let after = webview.cookies_for_url(url).map_err(|e| e.to_string())?;
-    let probe_seen = after.iter().any(|c| c.name() == "artika_m0_probe");
-    let all_count = webview.cookies().map(|c| c.len()).unwrap_or(0);
+    let set_result = pages::set_cookie(&app, &label, "artika_m0_probe", &now_secs().to_string(), domain);
+    let after = pages::cookies_for_url(&app, &label, site).unwrap_or_default();
+    let probe_seen = after.iter().any(|(name, _)| name == "artika_m0_probe");
+    let all_count = pages::cookie_count(&app, &label);
     let result = serde_json::json!({
         "profile": key,
         "cookie_names": before,
@@ -406,8 +389,8 @@ async fn badge_probe(app: AppHandle, state: State<'_, Spike>, key: String) -> Re
         let g = state.inner.lock().unwrap();
         g.live.iter().find(|l| l.key == key).map(|l| l.label.clone())
     };
-    let cookies = match live_label.and_then(|l| app.get_webview(&l)) {
-        Some(webview) => x_cookie_pairs(&webview),
+    let cookies = match live_label {
+        Some(label) => x_cookie_pairs(&app, &label),
         None => state.inner.lock().unwrap().cookie_cache.get(&key).cloned().unwrap_or_default(),
     };
     let ua = user_agent_for(&state.inner.lock().unwrap().ua_mode).unwrap_or(CHROME_UA);
@@ -434,6 +417,7 @@ fn engine_info() -> serde_json::Value {
     serde_json::json!({
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
+        "shared_webview2": pages::shared_mode(),
         "engine": if cfg!(windows) { "WebView2" } else if cfg!(target_os = "linux") { "WebKitGTK" } else { "other" },
         "dmabuf_disabled": std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").ok(),
         "compositing_disabled": std::env::var("WEBKIT_DISABLE_COMPOSITING_MODE").ok(),
@@ -450,9 +434,10 @@ fn start_page_drain(app: AppHandle) {
             g.live.iter().map(|l| (l.key.clone(), l.label.clone())).collect()
         };
         for (key, label) in lives {
-            let Some(webview) = app.get_webview(&label) else { continue };
             let cb_app = app.clone();
-            let _ = webview.eval_with_callback(
+            pages::eval_with_callback(
+                &app,
+                &label,
                 "(window.__artikaM0 ? window.__artikaM0.drain() : [{type:'not-injected', href: location.href}])",
                 move |raw| {
                     let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
@@ -570,8 +555,13 @@ fn main() {
                 .inner_size(1280.0, 800.0)
                 .maximized(true)
                 .build()?;
+            let mut shell = WebviewBuilder::new("shell", WebviewUrl::App("index.html".into()));
+            if pages::shared_mode() {
+                // Same WebView2 user-data folder as the pages, so the shell joins their browser process.
+                shell = shell.data_directory(pages::shared_user_data(app.handle()));
+            }
             window.add_child(
-                WebviewBuilder::new("shell", WebviewUrl::App("index.html".into())),
+                shell,
                 LogicalPosition::new(0.0, 0.0),
                 LogicalSize::new(1280.0, SHELL_HEIGHT),
             )?;

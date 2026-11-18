@@ -4,11 +4,10 @@
 //! m0-report.json (+ .md) to the app data folder (and to M0_REPORT if set).
 //! M0_AUTOTEST_EXIT=1 quits the app when done.
 
-use crate::{data_dir, live_pages, memory, open_profile_now, suspend_all_now, Spike, EVENTS};
+use crate::{data_dir, live_pages, memory, open_profile_now, pages, suspend_all_now, Spike, EVENTS};
 use serde_json::{json, Value};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::webview::Cookie;
 use tauri::{AppHandle, Manager};
 use url::Url;
 
@@ -45,16 +44,17 @@ fn parse_eval(raw: &str) -> Value {
 }
 
 fn eval_json(app: &AppHandle, key: &str, js: &str) -> Option<Value> {
-    let webview = app.get_webview(&label_of(app, key)?)?;
+    let label = label_of(app, key)?;
     let (tx, rx) = mpsc::channel::<String>();
     let tx = Mutex::new(Some(tx));
-    webview
-        .eval_with_callback(js, move |raw| {
-            if let Some(tx) = tx.lock().unwrap().take() {
-                let _ = tx.send(raw);
-            }
-        })
-        .ok()?;
+    let sent = pages::eval_with_callback(app, &label, js, move |raw| {
+        if let Some(tx) = tx.lock().unwrap().take() {
+            let _ = tx.send(raw);
+        }
+    });
+    if !sent {
+        return None;
+    }
     rx.recv_timeout(Duration::from_secs(5)).ok().map(|raw| parse_eval(&raw))
 }
 
@@ -132,9 +132,8 @@ fn open_and_wait(app: &AppHandle, report: &mut Report, key: &str, discord: bool)
 
 fn cookie_names(app: &AppHandle, key: &str, site: &str) -> Vec<String> {
     label_of(app, key)
-        .and_then(|l| app.get_webview(&l))
-        .and_then(|w| w.cookies_for_url(Url::parse(site).unwrap()).ok())
-        .map(|cookies| cookies.iter().map(|c| c.name().to_string()).collect())
+        .and_then(|l| pages::cookies_for_url(app, &l, site))
+        .map(|cookies| cookies.into_iter().map(|(name, _)| name).collect())
         .unwrap_or_default()
 }
 
@@ -155,13 +154,7 @@ pub fn run(app: AppHandle) {
 
         // 2. Profile isolation: a cookie set in X 2 must not appear in X 3.
         let marker = format!("m0-{}", started.elapsed().as_millis());
-        let set = label_of(&app, "x-2").and_then(|l| app.get_webview(&l)).map(|w| {
-            let mut c = Cookie::new("artika_iso", marker.clone());
-            c.set_domain(".x.com");
-            c.set_path("/");
-            c.set_secure(true);
-            w.set_cookie(c).map_err(|e| e.to_string())
-        });
+        let set = label_of(&app, "x-2").map(|l| pages::set_cookie(&app, &l, "artika_iso", &marker, ".x.com"));
         std::thread::sleep(Duration::from_secs(1));
         let in_x2 = cookie_names(&app, "x-2", "https://x.com/");
         let in_x3 = cookie_names(&app, "x-3", "https://x.com/");
@@ -185,8 +178,8 @@ pub fn run(app: AppHandle) {
 
         // 4. Navigation guard: X's password page is refused and redirected.
         let before = EVENTS.lock().unwrap().len();
-        if let Some(w) = label_of(&app, "x-2").and_then(|l| app.get_webview(&l)) {
-            let _ = w.navigate(Url::parse("https://x.com/settings/password").unwrap());
+        if let Some(l) = label_of(&app, "x-2") {
+            let _ = pages::navigate(&app, &l, &Url::parse("https://x.com/settings/password").unwrap());
         }
         std::thread::sleep(Duration::from_secs(6));
         let blocked_event = EVENTS.lock().unwrap()[before..]
@@ -224,6 +217,7 @@ pub fn run(app: AppHandle) {
             "app": "Super ARTIKA M0",
             "os": std::env::consts::OS,
             "engine": if cfg!(windows) { "WebView2" } else { "WebKitGTK" },
+            "shared_webview2": pages::shared_mode(),
             "ua_mode": ua_mode,
             "user_agent_seen": first.get("ua").cloned().unwrap_or(Value::Null),
             "reopened_probe_url": reopened.get("url").cloned().unwrap_or(Value::Null),
@@ -244,8 +238,8 @@ pub fn run(app: AppHandle) {
 
 fn markdown(r: &Value) -> String {
     let mut md = format!(
-        "## M0 automatic run: {} / {} ({} user agent)\n\n**{} of {} checks passed** in {} s.\n\nUser agent seen by the page: `{}`\n\n| Check | Result |\n|---|---|\n",
-        r["os"], r["engine"], r["ua_mode"], r["passed"], r["total"], r["seconds"], r["user_agent_seen"].as_str().unwrap_or("?")
+        "## M0 automatic run: {} / {} ({} user agent, shared WebView2: {})\n\n**{} of {} checks passed** in {} s.\n\nUser agent seen by the page: `{}`\n\n| Check | Result |\n|---|---|\n",
+        r["os"], r["engine"], r["ua_mode"], r["shared_webview2"], r["passed"], r["total"], r["seconds"], r["user_agent_seen"].as_str().unwrap_or("?")
     );
     for s in r["steps"].as_array().into_iter().flatten() {
         let extra = s["detail"]["seconds_to_render"].as_f64().map(|t| format!(" ({t} s)")).unwrap_or_default();

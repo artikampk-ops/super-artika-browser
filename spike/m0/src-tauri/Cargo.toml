@@ -18,6 +18,11 @@ sysinfo = "0.33"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tokio = { version = "1", features = ["time"] }
 
+# Windows: wry directly, for the shared-WebView2 page mode (WebView2 profile names).
+# Same wry minor version as tauri-runtime-wry 2.12, so there is only one copy.
+[target.'cfg(windows)'.dependencies]
+wry = "0.57"
+
 [profile.release]
 codegen-units = 1
 lto = true

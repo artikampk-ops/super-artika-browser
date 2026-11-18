@@ -80,10 +80,14 @@ jobs:
         shell: pwsh
         run: |
           $env:M0_AUTOTEST = '1'; $env:M0_AUTOTEST_EXIT = '1'; $env:M0_UA = 'default'
-          $env:M0_REPORT = "$PWD\m0-report-windows-default.json"
-          $p = Start-Process -FilePath .\src-tauri\target\release\super-artika-m0.exe -PassThru
-          if (-not $p.WaitForExit(900000)) { $p.Kill(); "run timed out" }
-          if (Test-Path "$env:M0_REPORT.md") { Get-Content "$env:M0_REPORT.md" | Add-Content $env:GITHUB_STEP_SUMMARY } else { "no Windows report" | Add-Content $env:GITHUB_STEP_SUMMARY }
+          foreach ($mode in @('separate', 'shared')) {
+            $env:M0_SHARED = if ($mode -eq 'shared') { '1' } else { '0' }
+            $env:M0_REPORT = "$PWD\m0-report-windows-$mode.json"
+            Remove-Item "$env:LOCALAPPDATA\com.artika.super.m0" -Recurse -Force -ErrorAction SilentlyContinue
+            $p = Start-Process -FilePath .\src-tauri\target\release\super-artika-m0.exe -PassThru
+            if (-not $p.WaitForExit(900000)) { $p.Kill(); "run ($mode) timed out" }
+            if (Test-Path "$env:M0_REPORT.md") { Get-Content "$env:M0_REPORT.md" | Add-Content $env:GITHUB_STEP_SUMMARY } else { "no Windows report ($mode)" | Add-Content $env:GITHUB_STEP_SUMMARY }
+          }
 
       - name: Publish to the m0-latest prerelease
         if: github.event_name != 'pull_request'
