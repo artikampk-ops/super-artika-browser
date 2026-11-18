@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, errorText, events, pageKey, type DirectoryUser, type InboxView, type Notice, type PageKind, type PagesView, type SessionView, type Workspace as WorkspaceData } from './api';
+  import { api, errorText, events, pageKey, type DirectoryUser, type InboxView, type Notice, type UpdateReady, type PageKind, type PagesView, type SessionView, type Workspace as WorkspaceData } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Home from './Home.svelte';
   import Inbox from './Inbox.svelte';
@@ -14,6 +14,17 @@
 
   let { session, version, online, onSignOut, onBoost }: { session: SessionView; version: string; online: boolean; onSignOut: () => void; onBoost: () => Promise<void> } = $props();
   let boostAsk = $state(false);
+  let update = $state<UpdateReady | null>(null);
+  let updating = $state(false);
+  async function restartToUpdate() {
+    updating = true;
+    try {
+      await api.installUpdate();
+    } catch (e) {
+      error = errorText(e);
+      updating = false;
+    }
+  }
 
   type View = 'home' | 'people' | 'profiles' | 'inbox' | 'logins';
   let view = $state<View>('home');
@@ -153,7 +164,8 @@
     if (content) observer.observe(content);
     window.addEventListener('resize', reportBounds);
     reportBounds();
-    const unlisten = [events.pages(v => (pages = v)), events.shortcut(shortcut), events.inbox(v => (inbox = v))];
+    const unlisten = [events.pages(v => (pages = v)), events.shortcut(shortcut), events.inbox(v => (inbox = v)), events.updateReady(v => (update = v))];
+    void api.updateReady().then(v => (update = v));
     void api.inbox().then(v => (inbox = v));
     // The same shortcuts as inside the pages (inject.js), while the shell has the keyboard.
     const onKey = (e: KeyboardEvent) => {
@@ -251,6 +263,7 @@
       </form>
       {#if !online}<span class="chip warn">Offline · retrying</span>{/if}
       {#if error}<span class="chip warn" title={error}>{error}</span>{/if}
+      {#if update}<button class="btn small primary" disabled={updating} onclick={restartToUpdate} title="Version {update.version} is downloaded. Your tabs come back after the restart.">{updating ? 'Restarting…' : `Restart to update (${update.version})`}</button>{/if}
       <button class="icon-btn" onclick={async () => { await show(view); boostAsk = true; }} aria-label="Booster" title="Booster: clear caches, keep X and Discord sign-ins"><Icon name="zap" /></button>
       <button class="icon-btn bell" class:on={!activeTab && view === 'inbox'} onclick={() => show('inbox')} aria-label="Notifications" title="Notifications">
         <Icon name="bell" />{#if unreadNotices}<span class="badge">{unreadNotices > 99 ? '99+' : unreadNotices}</span>{/if}

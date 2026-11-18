@@ -141,6 +141,12 @@ export interface SavedLogin {
   username: string;
 }
 
+/** A newer version, downloaded and verified, waiting for a restart. */
+export interface UpdateReady {
+  version: string;
+  notes?: string | null;
+}
+
 export interface TransferProgress {
   done: number;
   total: number;
@@ -178,6 +184,8 @@ export const api = {
   saveLogin: (service: PageKind, profile: number, username: string, password: string) => invoke<void>('save_login', { service, profile, username, password }),
   forgetLogin: (service: PageKind, profile: number) => invoke<void>('forget_login', { service, profile }),
   toggleIdManager: () => invoke<void>('toggle_id_manager'),
+  updateReady: () => invoke<UpdateReady | null>('update_ready'),
+  installUpdate: () => invoke<void>('install_update'),
   focusMain: () => invoke<void>('focus_main'),
   currentView: () => invoke<SessionView | null>('current_view'),
   closeProfile: (key: string) => invoke<void>('close_profile', { key }),
@@ -195,6 +203,7 @@ export const events = {
   forcedLogout: (fn: (reason: string) => void): Promise<UnlistenFn> => listen<string>('forced-logout', e => fn(e.payload)),
   connection: (fn: (online: boolean) => void): Promise<UnlistenFn> => listen<boolean>('connection', e => fn(e.payload)),
   blocked: (fn: (url: string) => void): Promise<UnlistenFn> => listen<string>('blocked', e => fn(e.payload)),
+  updateReady: (fn: (v: UpdateReady) => void): Promise<UnlistenFn> => listen<UpdateReady>('update-ready', e => fn(e.payload)),
   transferProgress: (fn: (v: TransferProgress) => void): Promise<UnlistenFn> => listen<TransferProgress>('transfer-progress', e => fn(e.payload)),
   inbox: (fn: (v: InboxView) => void): Promise<UnlistenFn> => listen<InboxView>('inbox', e => fn(e.payload)),
   /** A shortcut pressed inside a page: home, address, profile-1..9. */

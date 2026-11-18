@@ -16,6 +16,7 @@ mod pages;
 mod team;
 mod transfer;
 mod upkeep;
+mod updates;
 
 use artika_api::{Client, User, Workspace};
 use artika_store::Vault;
@@ -619,7 +620,11 @@ fn start_maintenance_check(app: AppHandle) {
 
 fn main() {
     let api = Client::new(&auth::server_url()).expect("valid ARTIKA server address");
+    let mut context = tauri::generate_context!();
+    updates::configure(&mut context);
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Pending::default())
         .setup(move |app| {
             let vault = Vault::open(data_dir(app.handle()).join("vault"))?;
             // ARTIKA 1.3.15 may have left this PC's identity and sign-ins for us.
@@ -659,6 +664,7 @@ fn main() {
             upkeep::start(app.handle().clone());
             handover::start(app.handle().clone());
             idmanager::register_shortcut(app.handle());
+            updates::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -680,6 +686,8 @@ fn main() {
             notify::inbox_clear,
             transfer::send_session,
             upkeep::run_booster,
+            updates::update_ready,
+            updates::install_update,
             idmanager::toggle_id_manager,
             idmanager::focus_main,
             idmanager::current_view,
@@ -697,6 +705,6 @@ fn main() {
             team::user_action,
             team::admin_action
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Super ARTIKA");
 }
