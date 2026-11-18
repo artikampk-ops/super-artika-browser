@@ -146,7 +146,7 @@
   <header class="top">
     <div class="who">
       <h2>{title}</h2>
-      <span class="badge {me.role}">{admin ? roleLabel(me.role) : me.username}</span>
+      <span class="badge {me.role}">{roleLabel(me.role)}</span>
     </div>
     <div class="finder">
       <label class="search-box"><Icon name="search" size={15} /><input placeholder="Search people" bind:value={search} /></label>
@@ -211,18 +211,18 @@
               {#each rows as u (u.id)}
                 {@const parent = byId.get(u.parent_id ?? -1)}
                 <tr class:locked={u.maintenance}>
-                  <td><span class="status-dot" class:on={u.online}></span> {u.username}</td>
+                  <td class="nowrap"><span class="status-dot" class:on={u.online}></span> {u.username}</td>
                   <td>{u.employee_name || '–'}</td>
                   <td><span class="badge {u.role}">{roleLabel(u.role)}</span></td>
                   <td>{parent ? parent.username : '–'}</td>
                   <td>{u.created_at ? new Date(u.created_at.replace(' ', 'T') + 'Z').toLocaleDateString() : '–'}</td>
-                  <td class="acts">
-                    {#if !isAdmin(u.role)}<button class="btn small" onclick={() => onOpenPerson(u)}>Profiles</button>{/if}
-                    {#if canEdit(me, u)}<button class="btn small" onclick={() => (dialog = { kind: 'person', editing: u })}>Edit</button>{/if}
-                    {#if outranks(me, u)}<button class="btn small" onclick={() => (dialog = { kind: 'password', target: u })}>Reset Password</button>{/if}
-                    {#if canDelete(me, u)}<button class="btn small danger" onclick={() => remove(u)}>Delete</button>{/if}
-                    {#if outranks(me, u) && !isAdmin(u.role)}<button class="btn small" onclick={() => lock(u)}>{u.maintenance ? 'Release workspace' : 'Lock workspace'}</button>{/if}
-                  </td>
+                  <td><div class="acts">
+                    {#if !isAdmin(u.role)}<button class="act" title="Open {u.username}'s profiles" onclick={() => onOpenPerson(u)}>Profiles</button>{/if}
+                    {#if canEdit(me, u)}<button class="act" title="Edit {u.username}" onclick={() => (dialog = { kind: 'person', editing: u })}>Edit</button>{/if}
+                    {#if outranks(me, u)}<button class="act" title="Reset {u.username}'s password" onclick={() => (dialog = { kind: 'password', target: u })}>Password</button>{/if}
+                    {#if outranks(me, u) && !isAdmin(u.role)}<button class="act" title={u.maintenance ? 'Release the workspace' : 'Lock the workspace (signs them out)'} onclick={() => lock(u)}>{u.maintenance ? 'Release' : 'Lock'}</button>{/if}
+                    {#if canDelete(me, u)}<button class="act danger" title="Delete {u.username}" onclick={() => remove(u)}>Delete</button>{/if}
+                  </div></td>
                 </tr>
               {:else}
                 <tr><td colspan="6" class="muted">No matching users.</td></tr>
@@ -264,7 +264,7 @@
   .hits button { display: flex; align-items: center; gap: 8px; padding: 8px; border: 0; border-radius: 8px; background: none; text-align: left; color: var(--text); }
   .hits button:hover:not(:disabled) { background: var(--hover); }
   .hit-name { flex: 1; font-weight: 600; }
-  .body { display: grid; grid-template-columns: 290px 1fr; min-height: 0; }
+  .body { display: grid; grid-template-columns: 250px 1fr; min-height: 0; }
   .directory { border-right: 1px solid var(--line); padding: 16px 10px; display: grid; grid-template-rows: auto 1fr; min-height: 0; background: var(--side); }
   .directory h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); padding: 0 10px 8px; font-family: var(--body); }
   .dir-tree { overflow: auto; }
@@ -291,7 +291,12 @@
   th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); background: var(--chrome); padding: 10px 12px; white-space: nowrap; }
   td { padding: 8px 12px; border-top: 1px solid var(--line); vertical-align: middle; }
   tr.locked td { background: color-mix(in srgb, var(--warn) 6%, transparent); }
-  .acts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .acts { display: flex; flex-wrap: wrap; gap: 4px; }
+  .act { border: 1px solid var(--line); background: var(--surface, transparent); color: var(--text); border-radius: 6px; padding: 3px 9px; font-size: 12px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+  .act:hover { border-color: var(--accent); color: var(--accent); }
+  .act.danger { color: var(--danger, #e5484d); }
+  .act.danger:hover { border-color: var(--danger, #e5484d); }
+  td.nowrap { white-space: nowrap; }
   .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; background: var(--accent-soft); color: var(--accent); white-space: nowrap; }
   .hierarchy { display: grid; gap: 6px; }
   .h-node { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }

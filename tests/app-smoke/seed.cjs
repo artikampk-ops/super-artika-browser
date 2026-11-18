@@ -41,6 +41,12 @@ async function seed() {
     users = (await call('GET', '/api/app/users', null, app)).json.users;
     lead = users.find(u => u.username === env.EMPLOYEE_USER);
   }
+  // A small team under the lead, so the Team Dashboard has a tree to show.
+  for (const [username, role, parent] of [['local-atl', 'assistant_team_lead', () => lead.id], ['local-member', 'employee', () => users.find(u => u.username === 'local-atl').id]]) {
+    if (users.some(u => u.username === username)) continue;
+    await call('POST', '/api/app/user-action', { action: 'create-user', username, employee_name: username === 'local-atl' ? 'Test Assistant' : 'Test Member', password: 'Tmp-' + require('crypto').randomBytes(12).toString('base64url'), role, parent_id: parent() }, app);
+    users = (await call('GET', '/api/app/users', null, app)).json.users;
+  }
   if (!state.profiles) {
     state.profiles = [];
     for (const name of ['X Alpha', 'X Beta', 'X Gamma', 'X Delta']) {
