@@ -286,8 +286,9 @@ mod tests {
         // A new tab goes right after the shown one.
         let order: Vec<u64> = t.all().iter().map(|t| t.id).collect();
         assert_eq!(order, vec![a, c, b, other]);
-        // Ctrl+Tab cycles only within the profile, in strip order.
-        assert_eq!(t.cycle(true), Some(c));
+        // The new tab is shown; Ctrl+Tab cycles only within the profile, in strip order.
+        assert_eq!(t.active_id(), Some(c));
+        assert_eq!(t.cycle(true), Some(b));
         t.show(b);
         assert_eq!(t.cycle(true), Some(a));
         assert_eq!(t.cycle(false), Some(c));
