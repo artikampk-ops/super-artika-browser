@@ -161,7 +161,16 @@
     if (location.origin === 'https://x.com' && ['/', '/login', '/i/flow/login', '/i/jf/onboarding/web'].includes(location.pathname)) return 'x';
     return null;
   };
-  const visible = el => !!el && el.isConnected && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  // Shown to the user: X keeps an invisible (opacity 0) password field over its sign-in
+  // form for password managers, which must not count as the password step.
+  const visible = el => {
+    if (!el || !el.isConnected || el.getClientRects().length === 0) return false;
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0) return false;
+    }
+    return true;
+  };
   const completed = new Set();
   let lastService = null;
   setInterval(() => {
@@ -186,9 +195,14 @@
       completed.add(step);
       if (service === 'discord') { if (field.form) field.form.requestSubmit(); }
       else {
+        // A real button with the step's caption; else the element showing it (X draws
+        // "Continue" as a plain div); else submit the form.
         const captions = password ? ['log in'] : ['next', 'continue'];
-        const button = [...document.querySelectorAll('button,[role="button"]')].find(b => visible(b) && captions.includes(b.textContent.trim().toLowerCase()));
+        const labelled = el => visible(el) && captions.includes(el.textContent.trim().toLowerCase());
+        const button = [...document.querySelectorAll('button,[role="button"]')].find(labelled)
+          || [...document.querySelectorAll('div,span,p')].filter(e => e.children.length === 0).filter(labelled).map(e => e.closest('[tabindex],div') || e)[0];
         if (button) button.click();
+        else if (field.form) field.form.requestSubmit();
       }
     } catch { /* the page changed under us */ }
   }, 1000);

@@ -86,7 +86,8 @@ fn start_server() -> Option<Server> {
 }
 
 async fn wait_ready(client: &Client) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // Three servers start at once (one per test); Windows runners can be slow.
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match client.health().await {
             Ok(health) if health.ok => return,

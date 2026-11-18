@@ -6,6 +6,7 @@
 //   node cdp.cjs click "<button text>"   (first shell button whose text contains it)
 //   node cdp.cjs cookie-get <urlPart> <name>          (that page's profile cookie: domain and value)
 //   node cdp.cjs cookie-set <urlPart> <name> <value>  (as a .x.com domain cookie, test values only)
+//   node cdp.cjs raw <urlPart> <DevTools method> '<json params>'
 //   node cdp.cjs key <urlPart> ctrl+t    (real key press in that page: ctrl/shift + letter, digit, Tab, F5)
 const fs = require('fs');
 const path = require('path');
@@ -15,7 +16,8 @@ async function targets() {
 }
 
 async function session(urlPart) {
-  const list = (await targets()).filter(t => t.type === 'page' && t.url.includes(urlPart));
+  // 'tauri.localhost' means the main window, not the ID Manager window (#idmanager).
+  const list = (await targets()).filter(t => t.type === 'page' && t.url.includes(urlPart) && !(urlPart === 'tauri.localhost' && t.url.includes('#idmanager')));
   if (!list.length) throw new Error(`no page matching ${urlPart}`);
   const ws = new WebSocket(list[0].webSocketDebuggerUrl);
   await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; });
@@ -58,6 +60,12 @@ const [cmd, a, b] = process.argv.slice(2);
     for (const type of ['rawKeyDown', 'keyUp']) await s.send('Input.dispatchKeyEvent', { type, modifiers: mods, key: name, code, windowsVirtualKeyCode: vk });
     s.close();
     console.log('pressed', b, 'in', a);
+  }
+  else if (cmd === 'raw') {
+    const s = await session(a);
+    const r = await s.send(b, JSON.parse(process.argv[5] || '{}'));
+    s.close();
+    console.log(JSON.stringify(r.result ?? r.error));
   }
   else if (cmd === 'cookie-get' || cmd === 'cookie-set') {
     const s = await session(a);
