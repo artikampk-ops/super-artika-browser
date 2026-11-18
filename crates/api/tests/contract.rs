@@ -5,7 +5,8 @@
 //! Needs Python 3. Without it the test is skipped, unless ARTIKA_CONTRACT_REQUIRED=1
 //! (set in CI), in which case it fails.
 
-use artika_api::{AdminAction, ApiError, Client, RegisterRequest, UserAction};
+use artika_api::{AdminAction, ApiError, Client, OutgoingBundle, RegisterRequest, UserAction};
+use artika_transfer::{encrypt_for_device, Context, DeviceKey, Envelope};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -292,4 +293,57 @@ async fn team_and_admin_actions() {
     let data = admin.admin_data().await.unwrap();
     assert!(data.profiles.is_empty() && data.discord_accounts.is_empty());
     assert!(!data.users.iter().any(|u| u.id == employee_id));
+}
+
+/// Session transfer as the app does it: register this device's key, list recipients,
+/// send an encrypted X and Discord session, and receive and decrypt them again.
+#[tokio::test]
+async fn session_transfer_round_trip() {
+    let Some(server) = start_server() else { return };
+    let mut admin = Client::new(&server.base).unwrap();
+    wait_ready(&admin).await;
+    let device = admin.register(&register_request("")).await.unwrap();
+    approve(&server.base, &device.id, APP_USER).await;
+    let owner = admin.login(APP_USER, APP_PASSWORD).await.unwrap().user;
+    let lead = admin
+        .user_action(&UserAction::CreateUser { username: "transfer-lead".into(), employee_name: "Lead".into(), password: "lead-password-1".into(), role: "team_lead".into(), parent_id: Some(owner.id) })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let profile = admin.admin_action(&AdminAction::Profile { id: None, name: "Transfer X".into(), user_ids: vec![lead] }).await.unwrap().id.unwrap();
+
+    // Without a registered key this device is not a recipient.
+    assert!(admin.session_keys(lead, profile).await.unwrap().iter().all(|d| d.device_id != device.id));
+    let key = DeviceKey::generate().unwrap();
+    let pem = key.public_pem().unwrap();
+    admin.register_session_key(&pem).await.unwrap();
+
+    // X: the admin's device is a recipient for the team lead's profile (as their manager).
+    let recipients = admin.session_keys(lead, profile).await.unwrap();
+    let me = recipients.iter().find(|d| d.device_id == device.id).expect("this device is a recipient");
+    let payload = serde_json::json!({ "cookies": [{ "name": "auth_token", "value": "secret-token", "domain": ".x.com", "path": "/", "secure": true, "httpOnly": true }], "created_at": 1 });
+    let envelope = encrypt_for_device(&payload, &me.public_key, &Context::x(lead, profile, &device.id)).unwrap();
+    let sent = admin.save_session_bundles(lead, profile, &[OutgoingBundle { device_id: device.id.clone(), envelope: serde_json::to_value(&envelope).unwrap() }]).await.unwrap();
+    assert_eq!(sent, 1);
+    let bundle = admin.session_bundle(profile, Some(lead)).await.unwrap();
+    assert_eq!(bundle.device_id.as_deref(), Some(device.id.as_str()));
+    assert!(bundle.updated_at.unwrap() > 0);
+    let received: Envelope = serde_json::from_value(bundle.envelope.unwrap()).unwrap();
+    let opened: serde_json::Value = key.decrypt(&received, &Context::x(lead, profile, &device.id)).unwrap();
+    assert_eq!(opened["cookies"][0]["value"], "secret-token");
+    // Bound to its profile: another context does not open it.
+    assert!(key.decrypt::<serde_json::Value>(&received, &Context::x(lead, profile + 1, &device.id)).is_err());
+
+    // Discord, default account (0).
+    let recipients = admin.discord_session_keys(lead, 0).await.unwrap();
+    let me = recipients.iter().find(|d| d.device_id == device.id).expect("Discord recipient");
+    let payload = serde_json::json!({ "type": "discord-profile-v2", "token": "\"a-discord-token-of-enough-length\"", "cookies": [] });
+    let envelope = encrypt_for_device(&payload, &me.public_key, &Context::discord(lead, 0, &device.id)).unwrap();
+    let sent = admin.save_discord_session_bundles(lead, 0, &[OutgoingBundle { device_id: device.id.clone(), envelope: serde_json::to_value(&envelope).unwrap() }]).await.unwrap();
+    assert_eq!(sent, 1);
+    let bundle = admin.discord_session_bundle(lead, 0).await.unwrap();
+    let received: Envelope = serde_json::from_value(bundle.envelope.unwrap()).unwrap();
+    let opened: serde_json::Value = key.decrypt(&received, &Context::discord(lead, 0, &device.id)).unwrap();
+    assert_eq!(opened["type"], "discord-profile-v2");
 }

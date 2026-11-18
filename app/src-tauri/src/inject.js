@@ -17,12 +17,20 @@
   if (window.top !== window) return;
 
   const events = [];
+  // Discord removes its token from localStorage while it runs; the token its own API
+  // requests carry is kept here so an admin can send this sign-in (as 1.3.14 did).
+  let discordToken = null;
+  const noteAuth = (url, value) => {
+    try {
+      if (isDiscord && value && new URL(url, location.href).pathname.startsWith('/api/')) discordToken = String(value);
+    } catch { /* ignore */ }
+  };
   const push = (type, data) => {
     events.push({ type, at: Date.now(), href: location.href, ...data });
     if (events.length > 200) events.shift();
   };
   Object.defineProperty(window, '__artikaSite', {
-    value: Object.freeze({ drain: () => events.splice(0, events.length), engine: navigator.userAgent }),
+    value: Object.freeze({ drain: () => events.splice(0, events.length), engine: navigator.userAgent, discordToken: () => discordToken }),
     configurable: false, enumerable: false, writable: false,
   });
   push('injected', { ua: navigator.userAgent });
@@ -82,6 +90,13 @@
         push('blocked-request', { via: 'fetch', method, url: String(url).slice(0, 200) });
         return Promise.reject(new TypeError('Blocked by ARTIKA'));
       }
+      const headers = (init && init.headers) || (input && input.headers);
+      if (headers) {
+        const auth = typeof headers.get === 'function' ? headers.get('authorization')
+          : Array.isArray(headers) ? (headers.find(h => String(h[0]).toLowerCase() === 'authorization') || [])[1]
+          : headers.Authorization || headers.authorization;
+        noteAuth(url, auth);
+      }
     } catch { /* fall through */ }
     return nativeFetch.apply(this, arguments);
   };
@@ -90,6 +105,11 @@
   XMLHttpRequest.prototype.open = function (method, url) {
     this.__artika = { method, url: String(url) };
     return open.apply(this, arguments);
+  };
+  const setHeader = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+    if (String(name).toLowerCase() === 'authorization' && this.__artika) noteAuth(this.__artika.url, value);
+    return setHeader.apply(this, arguments);
   };
   XMLHttpRequest.prototype.send = function (body) {
     const info = this.__artika;

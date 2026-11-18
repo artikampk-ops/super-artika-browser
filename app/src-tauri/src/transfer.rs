@@ -1,0 +1,533 @@
+//! Session transfer, compatible with ARTIKA 1.3.14 in both directions.
+//!
+//! - This PC has one RSA transfer key (kept in the encrypted vault); its public half is
+//!   registered with the server at every sign-in.
+//! - Receiving: every 15 s, for the signed-in user's own X profiles and Discord accounts
+//!   (and team members' profiles that have tabs here), fetch this device's encrypted
+//!   session; when it is newer than the last one installed, decrypt it and install it in
+//!   that profile's own store. A failed install puts the previous sign-in back.
+//! - Sending (admins): take the sign-in of a profile as stored on this PC, encrypt it for
+//!   every device the server lists, and upload it in batches of 100.
+//!
+//! Envelopes: RSA-OAEP-SHA256 + AES-256-GCM, bound to user, profile and device
+//! (crates/transfer). Payloads use Electron's cookie format (pages::PageCookie).
+
+use crate::{pages, profile_key, AppState};
+use artika_api::{ApiError, Client, OutgoingBundle, MAX_BUNDLES_PER_REQUEST};
+use artika_transfer::{encrypt_for_device, Context, DeviceKey, Envelope};
+use pages::PageCookie;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, State};
+use url::Url;
+
+const KEY_RECORD: &str = "transfer-key";
+const POLL: Duration = Duration::from_secs(15);
+const MAX_COOKIES: usize = 500;
+const DISCORD_CONTEXT: &str = "discord-profile-v2";
+const DISCORD_STORAGE_URL: &str = "https://discord.com/robots.txt";
+
+static UTIL_PAGES: AtomicU64 = AtomicU64::new(1);
+
+// ---------------- the device key ----------------
+
+#[derive(Serialize, Deserialize)]
+struct KeyRecord {
+    private_pem: String,
+}
+
+/// This PC's transfer key, created on first use and kept in the vault.
+fn device_key(app: &AppHandle) -> Result<DeviceKey, String> {
+    let state = app.state::<AppState>();
+    if let Some(record) = state.vault.get::<KeyRecord>(KEY_RECORD).ok().flatten() {
+        if let Ok(key) = DeviceKey::from_private_pem(&record.private_pem) {
+            return Ok(key);
+        }
+    }
+    let key = DeviceKey::generate().map_err(|e| e.to_string())?;
+    let record = KeyRecord { private_pem: key.private_pem().map_err(|e| e.to_string())? };
+    state.vault.put(KEY_RECORD, &record).map_err(|e| e.to_string())?;
+    Ok(key)
+}
+
+fn client(app: &AppHandle) -> Client {
+    tauri::async_runtime::block_on(app.state::<AppState>().api.lock()).clone()
+}
+
+fn block<T>(f: impl std::future::Future<Output = T>) -> T {
+    tauri::async_runtime::block_on(f)
+}
+
+// ---------------- cookie checks ----------------
+
+fn belongs(cookie: &PageCookie, kind: &str) -> bool {
+    let domain = cookie.domain.trim_start_matches('.').to_ascii_lowercase();
+    let roots: &[&str] = if kind == "x" { &["x.com", "twitter.com"] } else { &["discord.com", "discordapp.com"] };
+    roots.iter().any(|r| domain == *r || domain.ends_with(&format!(".{r}")))
+}
+
+/// The same limits as 1.3.14's validateProfileCookies.
+fn validate(cookies: &[PageCookie], kind: &str) -> Result<(), String> {
+    let bad = cookies.len() > MAX_COOKIES
+        || cookies.iter().any(|c| !belongs(c, kind) || c.name.is_empty() || c.name.len() > 4096 || c.value.len() > 16384 || !c.path.starts_with('/'));
+    if bad {
+        Err("The received sign-in is not valid.".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+fn not_expired(c: &PageCookie) -> bool {
+    c.expires.is_none_or(|e| e > now_secs())
+}
+
+/// A Discord token as stored in localStorage: a JSON string.
+fn validate_discord_token(value: &str) -> Result<String, String> {
+    let token: String = serde_json::from_str(value).map_err(|_| "Open the Discord account, sign in, wait for it to load, then send again.".to_string())?;
+    if token.len() < 20 || token.len() > 8192 || token.chars().any(char::is_whitespace) {
+        return Err("Open the Discord account, sign in, wait for it to load, then send again.".into());
+    }
+    Ok(token)
+}
+
+enum Check {
+    Valid,
+    Rejected,
+    Later(String),
+}
+
+/// Asks Discord whether a token signs in (as 1.3.14 verifyDiscordSession).
+fn verify_discord(token: &str) -> Check {
+    let result = block(async {
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
+        let response = http.get("https://discord.com/api/v10/users/@me").header("authorization", token).send().await.map_err(|e| e.to_string())?;
+        let status = response.status().as_u16();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        Ok::<_, String>((status, body.get("id").and_then(|v| v.as_str()).is_some_and(|id| !id.is_empty())))
+    });
+    match result {
+        Ok((200..=299, true)) => Check::Valid,
+        Ok((401 | 403, _)) => Check::Rejected,
+        Ok((429, _)) => Check::Later("Discord is rate limiting; trying again later.".into()),
+        Ok((status, _)) => Check::Later(format!("Discord answered {status}; trying again later.")),
+        Err(e) => Check::Later(e),
+    }
+}
+
+// ---------------- running work in a profile's store ----------------
+
+/// Runs a script in a page and waits for its string result.
+fn script(app: &AppHandle, label: &str, js: &str, wait: Duration) -> Option<String> {
+    let (tx, rx) = mpsc::channel();
+    pages::run_script(app, label, js, move |r| drop(tx.send(r)));
+    rx.recv_timeout(wait).ok().flatten()
+}
+
+/// Runs `work` with a page of profile `key`: a loaded tab if there is one, otherwise a
+/// hidden page at `url` that is closed afterwards.
+fn with_profile_page<T>(app: &AppHandle, key: &str, url: &str, need_url: bool, work: impl FnOnce(&str) -> Result<T, String>) -> Result<T, String> {
+    let live = app.state::<AppState>().pages.lock().unwrap().tabs.all().iter().find(|t| t.key == key && t.live()).and_then(|t| t.label.clone());
+    if let (Some(label), false) = (live.clone(), need_url) {
+        return work(&label);
+    }
+    let label = format!("util-{}", UTIL_PAGES.fetch_add(1, Ordering::Relaxed));
+    let spec = pages::PageSpec {
+        key: key.to_string(),
+        label: label.clone(),
+        url: Url::parse(url).map_err(|e| e.to_string())?,
+        data_dir: crate::data_dir(app).join("profiles").join(key),
+        init_script: String::new(),
+        events: std::sync::Arc::new(|_| {}),
+    };
+    let target = Url::parse(url).map_err(|e| e.to_string())?;
+    pages::create(app, spec, move |u| u.origin() == target.origin() || u.scheme() == "about")?;
+    // Wait until the page has loaded its address (its origin's storage is reachable then).
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let origin = Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_default();
+    let ready = loop {
+        let state = script(app, &label, "location.origin + ' ' + document.readyState", Duration::from_secs(3)).unwrap_or_default();
+        if state.ends_with("complete") && (state.starts_with(&origin) || url.starts_with("about:")) {
+            break true;
+        }
+        if Instant::now() > deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    };
+    let result = if ready { work(&label) } else { Err("The profile's storage did not open in time.".into()) };
+    pages::close(app, &label);
+    result
+}
+
+/// Suspends every loaded tab of a profile (their pages go; the tabs stay). Returns the
+/// tab that was shown, to show again afterwards.
+fn suspend_profile(app: &AppHandle, key: &str) -> Option<u64> {
+    let state = app.state::<AppState>();
+    let (changes, shown) = {
+        let mut p = state.pages.lock().unwrap();
+        let shown = p.tabs.active().filter(|t| t.key == key).map(|t| t.id);
+        let ids: Vec<u64> = p.tabs.all().iter().filter(|t| t.key == key && t.live()).map(|t| t.id).collect();
+        let mut close = Vec::new();
+        for id in ids {
+            close.extend(p.tabs.suspend(id).close);
+        }
+        (artika_tabs::Changes { create: Vec::new(), close }, shown)
+    };
+    let _ = crate::apply(app, changes);
+    shown
+}
+
+fn reload_profile(app: &AppHandle, key: &str) {
+    let labels: Vec<String> = app.state::<AppState>().pages.lock().unwrap().tabs.all().iter().filter(|t| t.key == key).filter_map(|t| t.label.clone()).collect();
+    for label in labels {
+        pages::eval(app, &label, "location.reload()");
+    }
+}
+
+fn show_again(app: &AppHandle, tab: Option<u64>) {
+    if let Some(id) = tab {
+        let changes = app.state::<AppState>().pages.lock().unwrap().tabs.show(id);
+        let _ = crate::apply(app, changes);
+    }
+}
+
+// ---------------- installing a received sign-in ----------------
+
+#[derive(Deserialize)]
+struct XPayload {
+    cookies: Vec<PageCookie>,
+}
+
+#[derive(Deserialize)]
+struct DiscordPayload {
+    #[serde(rename = "type")]
+    kind: String,
+    token: String,
+    #[serde(default)]
+    cookies: Vec<PageCookie>,
+}
+
+fn install_x(app: &AppHandle, key: &str, payload: XPayload) -> Result<bool, String> {
+    validate(&payload.cookies, "x")?;
+    let incoming: Vec<PageCookie> = payload.cookies.into_iter().filter(not_expired).collect();
+    let auth = incoming.iter().find(|c| c.name == "auth_token" && !c.value.is_empty()).cloned().ok_or("The received X sign-in has expired. Ask for a current one.")?;
+    let changed = with_profile_page(app, key, "about:blank", false, |label| {
+        let previous: Vec<PageCookie> = pages::read_cookies(app, label, "https://x.com/").into_iter().filter(|c| belongs(c, "x")).collect();
+        if previous.iter().any(|c| c.name == "auth_token" && c.value == auth.value) {
+            return Ok(false);
+        }
+        let installed = pages::write_cookies(app, label, &previous, &incoming).and_then(|_| {
+            let saved = pages::read_cookies(app, label, "https://x.com/");
+            if saved.iter().any(|c| c.name == "auth_token" && c.value == auth.value) {
+                Ok(())
+            } else {
+                Err("The profile's cookie store did not keep the sign-in.".to_string())
+            }
+        });
+        if let Err(e) = installed {
+            let _ = pages::write_cookies(app, label, &incoming, &previous);
+            return Err(e);
+        }
+        Ok(true)
+    })?;
+    if changed {
+        reload_profile(app, key);
+    }
+    Ok(changed)
+}
+
+const READ_TOKEN_JS: &str = "(() => { try { return localStorage.getItem('token') || ''; } catch (e) { return ''; } })()";
+
+fn install_discord(app: &AppHandle, key: &str, payload: DiscordPayload) -> Result<(), String> {
+    if payload.kind != DISCORD_CONTEXT {
+        return Err("The received Discord sign-in is not valid.".into());
+    }
+    let token = validate_discord_token(&payload.token)?;
+    validate(&payload.cookies, "discord")?;
+    match verify_discord(&token) {
+        Check::Valid => {}
+        Check::Rejected => return Err("Discord rejected this sign-in. Sign in again on the sending computer and resend it.".into()),
+        Check::Later(e) => return Err(format!("later: {e}")),
+    }
+    // Discord writes its token back when a page closes, so close the profile's pages first.
+    let shown = suspend_profile(app, key);
+    std::thread::sleep(Duration::from_millis(800));
+    let value = payload.token.clone();
+    let result = with_profile_page(app, key, DISCORD_STORAGE_URL, true, |label| {
+        let previous_token = script(app, label, READ_TOKEN_JS, Duration::from_secs(5)).unwrap_or_default();
+        let previous: Vec<PageCookie> = pages::read_cookies(app, label, "https://discord.com/").into_iter().filter(|c| belongs(c, "discord")).collect();
+        let set = format!("(() => {{ try {{ localStorage.setItem('token', {v}); return localStorage.getItem('token') === {v} ? 'ok' : 'no'; }} catch (e) {{ return 'no'; }} }})()", v = serde_json::to_string(&value).unwrap());
+        let applied = pages::write_cookies(app, label, &previous, &payload.cookies).and_then(|_| match script(app, label, &set, Duration::from_secs(5)).as_deref() {
+            Some("ok") => Ok(()),
+            _ => Err("Could not store the Discord sign-in.".to_string()),
+        });
+        if let Err(e) = applied {
+            let _ = pages::write_cookies(app, label, &payload.cookies, &previous);
+            let restore = if previous_token.is_empty() {
+                "localStorage.removeItem('token'), 'ok'".to_string()
+            } else {
+                format!("localStorage.setItem('token', {}), 'ok'", serde_json::to_string(&previous_token).unwrap())
+            };
+            let _ = script(app, label, &restore, Duration::from_secs(5));
+            return Err(e);
+        }
+        Ok(())
+    });
+    show_again(app, shown);
+    result
+}
+
+// ---------------- the receive loop ----------------
+
+#[derive(Default, Serialize, Deserialize)]
+struct Synced {
+    /// The server version of the last sign-in installed (or found broken), per profile key.
+    versions: HashMap<String, i64>,
+}
+
+fn synced_record(user_id: i64) -> String {
+    format!("transfer-synced-u{user_id}")
+}
+
+struct Target {
+    key: String,
+    kind: String,
+    profile: i64,
+    owner: i64,
+    name: String,
+}
+
+fn targets(app: &AppHandle) -> Vec<Target> {
+    let state = app.state::<AppState>();
+    let s = state.session.lock().unwrap();
+    let Some(view) = s.current.as_ref() else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut add = |kind: &str, profile: i64, owner: i64, name: &str| {
+        let key = profile_key(kind, owner, profile);
+        if !out.iter().any(|t: &Target| t.key == key) {
+            out.push(Target { key, kind: kind.into(), profile, owner, name: name.into() });
+        }
+    };
+    let workspaces = std::iter::once(&view.workspace).chain(s.viewed.values());
+    let open: Vec<String> = state.pages.lock().unwrap().tabs.all().iter().map(|t| t.key.clone()).collect();
+    for ws in workspaces {
+        let own = ws.user_id == view.user.id;
+        for p in &ws.profiles {
+            if own || open.contains(&profile_key("x", ws.user_id, p.id)) {
+                add("x", p.id, ws.user_id, &p.name);
+            }
+        }
+        let discord: Vec<(i64, String)> = if ws.discord_accounts.is_empty() { vec![(0, "Discord".into())] } else { ws.discord_accounts.iter().map(|a| (a.id, a.name.clone())).collect() };
+        for (id, name) in discord {
+            if own || open.contains(&profile_key("discord", ws.user_id, id)) {
+                add("discord", id, ws.user_id, &name);
+            }
+        }
+    }
+    out
+}
+
+pub fn start(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut registered_for: Option<String> = None;
+        let mut retry_at: HashMap<String, (Instant, u32)> = HashMap::new();
+        loop {
+            std::thread::sleep(POLL);
+            let state = app.state::<AppState>();
+            let (Some(me), Some(device)) = ({
+                let s = state.session.lock().unwrap();
+                (s.current.as_ref().map(|c| c.user.id), s.device.as_ref().map(|d| d.id.clone()))
+            }) else {
+                registered_for = None;
+                continue;
+            };
+            let api = client(&app);
+            let Some(session_token) = api.session_token().map(str::to_string) else { continue };
+            let Ok(key) = device_key(&app) else { continue };
+            // Register the key once per sign-in (the server keeps it per device).
+            if registered_for.as_deref() != Some(session_token.as_str()) {
+                let Ok(pem) = key.public_pem() else { continue };
+                if block(api.register_session_key(&pem)).is_ok() {
+                    registered_for = Some(session_token.clone());
+                } else {
+                    continue;
+                }
+            }
+            let mut synced: Synced = state.vault.get(&synced_record(me)).ok().flatten().unwrap_or_default();
+            let mut dirty = false;
+            for target in targets(&app) {
+                if retry_at.get(&target.key).is_some_and(|(at, _)| Instant::now() < *at) {
+                    continue;
+                }
+                let bundle = if target.kind == "x" { block(api.session_bundle(target.profile, Some(target.owner))) } else { block(api.discord_session_bundle(target.owner, target.profile)) };
+                let Ok(bundle) = bundle else { continue };
+                let (Some(envelope), Some(version)) = (bundle.envelope, bundle.updated_at) else { continue };
+                if synced.versions.get(&target.key).is_some_and(|v| *v >= version) {
+                    continue;
+                }
+                let device_id = bundle.device_id.unwrap_or_else(|| device.clone());
+                let Ok(envelope) = serde_json::from_value::<Envelope>(envelope) else { continue };
+                let result = if target.kind == "x" {
+                    key.decrypt::<XPayload>(&envelope, &Context::x(target.owner, target.profile, &device_id)).map_err(|e| e.to_string()).and_then(|p| install_x(&app, &target.key, p).map(|_| ()))
+                } else {
+                    key.decrypt::<DiscordPayload>(&envelope, &Context::discord(target.owner, target.profile, &device_id)).map_err(|e| e.to_string()).and_then(|p| install_discord(&app, &target.key, p))
+                };
+                match result {
+                    Ok(()) => {
+                        retry_at.remove(&target.key);
+                        synced.versions.insert(target.key.clone(), version);
+                        dirty = true;
+                        received(&app, &target, None);
+                    }
+                    // Temporary (Discord busy, storage slow): try again, 30 s up to 10 min.
+                    Err(e) if e.starts_with("later: ") => {
+                        let tries = retry_at.get(&target.key).map(|(_, n)| n + 1).unwrap_or(1);
+                        let wait = Duration::from_secs((30u64 << (tries - 1).min(5)).min(600));
+                        retry_at.insert(target.key.clone(), (Instant::now() + wait, tries));
+                    }
+                    // A definite failure waits for a newer send.
+                    Err(e) => {
+                        synced.versions.insert(target.key.clone(), version);
+                        dirty = true;
+                        received(&app, &target, Some(e));
+                    }
+                }
+            }
+            if dirty {
+                let _ = state.vault.put(&synced_record(me), &synced);
+            }
+        }
+    });
+}
+
+/// Tells the user in the inbox that a sign-in arrived (or could not be used).
+fn received(app: &AppHandle, target: &Target, error: Option<String>) {
+    let state = app.state::<AppState>();
+    let (title, body) = match error {
+        None => (format!("New sign-in received for {}", target.name), "Your admin sent it; the profile is ready.".to_string()),
+        Some(e) => (format!("A sign-in for {} could not be used", target.name), e),
+    };
+    state.inbox.lock().unwrap().add(&target.key, &target.kind, target.profile, target.owner, &title, &body, crate::notify::now_ms());
+    let _ = app.emit("inbox", state.inbox.lock().unwrap().view());
+}
+
+// ---------------- sending (admins) ----------------
+
+#[derive(Clone, Serialize)]
+pub struct SendResult {
+    pub devices: usize,
+}
+
+fn describe(e: ApiError) -> String {
+    match e {
+        ApiError::Rejected { message } | ApiError::Forbidden { message } => message,
+        ApiError::Network(_) => "Can't reach the ARTIKA server.".into(),
+        other => other.to_string(),
+    }
+}
+
+fn send_blocking(app: &AppHandle, kind: &str, owner: i64, profile: i64) -> Result<usize, String> {
+    let key = profile_key(kind, owner, profile);
+    let api = client(app);
+    let me_is_admin = app.state::<AppState>().session.lock().unwrap().current.as_ref().is_some_and(|c| matches!(c.user.role.as_str(), "admin" | "super_admin"));
+    if !me_is_admin {
+        return Err("Only an admin can send sign-ins.".into());
+    }
+    let (payload, recipients) = if kind == "x" {
+        let cookies: Vec<PageCookie> = with_profile_page(app, &key, "about:blank", false, |label| Ok(pages::read_cookies(app, label, "https://x.com/")))?.into_iter().filter(|c| belongs(c, "x")).collect();
+        if !cookies.iter().any(|c| c.name == "auth_token") {
+            return Err("Sign in to X in this profile on this PC first, then send.".into());
+        }
+        let millis = (now_secs() * 1000.0) as i64;
+        (serde_json::json!({ "cookies": cookies, "created_at": millis }), block(api.session_keys(owner, profile)).map_err(describe)?)
+    } else {
+        // The token Discord's own requests carry (live page), else the stored one.
+        let live = app.state::<AppState>().pages.lock().unwrap().tabs.all().iter().find(|t| t.key == key && t.live()).and_then(|t| t.label.clone());
+        let from_page = live.and_then(|label| script(app, &label, "(() => { try { const t = window.__artikaSite && window.__artikaSite.discordToken(); return t ? JSON.stringify(t) : ''; } catch (e) { return ''; } })()", Duration::from_secs(5))).filter(|t| !t.is_empty());
+        let (token, cookies) = with_profile_page(app, &key, DISCORD_STORAGE_URL, from_page.is_none(), |label| {
+            let token = match &from_page {
+                Some(t) => t.clone(),
+                None => script(app, label, READ_TOKEN_JS, Duration::from_secs(5)).unwrap_or_default(),
+            };
+            Ok((token, pages::read_cookies(app, label, "https://discord.com/")))
+        })?;
+        let plain = validate_discord_token(&token)?;
+        match verify_discord(&plain) {
+            Check::Valid => {}
+            Check::Rejected => return Err("Discord rejected this sign-in. Sign in again in this profile, then send.".into()),
+            Check::Later(e) => return Err(e),
+        }
+        let cookies: Vec<PageCookie> = cookies.into_iter().filter(|c| belongs(c, "discord")).take(MAX_COOKIES).collect();
+        (serde_json::json!({ "type": DISCORD_CONTEXT, "token": token, "cookies": cookies }), block(api.discord_session_keys(owner, profile)).map_err(describe)?)
+    };
+    if recipients.is_empty() {
+        return Err("Nobody can receive this yet: the person must sign in to ARTIKA once on their PC.".into());
+    }
+    let mut sent = 0;
+    for batch in recipients.chunks(MAX_BUNDLES_PER_REQUEST) {
+        let mut bundles = Vec::with_capacity(batch.len());
+        for device in batch {
+            let context = if kind == "x" { Context::x(owner, profile, &device.device_id) } else { Context::discord(owner, profile, &device.device_id) };
+            let envelope = encrypt_for_device(&payload, &device.public_key, &context).map_err(|e| e.to_string())?;
+            bundles.push(OutgoingBundle { device_id: device.device_id.clone(), envelope: serde_json::to_value(envelope).map_err(|e| e.to_string())? });
+        }
+        sent += if kind == "x" { block(api.save_session_bundles(owner, profile, &bundles)) } else { block(api.save_discord_session_bundles(owner, profile, &bundles)) }.map_err(describe)?;
+    }
+    Ok(sent)
+}
+
+/// Sends the sign-in of `owner`'s X profile or Discord account, as stored on this PC.
+#[tauri::command]
+pub async fn send_session(app: AppHandle, kind: String, owner: i64, profile: i64) -> Result<SendResult, String> {
+    if kind != "x" && kind != "discord" {
+        return Err("Unknown profile type".into());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || drop(tx.send(send_blocking(&app, &kind, owner, profile))));
+    let devices = rx.await.map_err(|_| "The send stopped.".to_string())??;
+    Ok(SendResult { devices })
+}
+
+#[derive(Clone, Serialize)]
+pub struct BulkProgress {
+    pub done: usize,
+    pub total: usize,
+    pub sent: usize,
+    pub failed: Vec<String>,
+}
+
+/// Sends every X profile and Discord account of `owner` that is signed in on this PC,
+/// reporting progress as "transfer-progress" events.
+#[tauri::command]
+pub async fn send_all_sessions(app: AppHandle, state: State<'_, AppState>, owner: i64) -> Result<BulkProgress, String> {
+    let workspace = {
+        let s = state.session.lock().unwrap();
+        let view = s.current.as_ref().ok_or("Not signed in")?;
+        if view.user.id == owner { Some(view.workspace.clone()) } else { s.viewed.get(&owner).cloned() }
+    }
+    .ok_or("Open this person in People first.")?;
+    let mut jobs: Vec<(String, i64, String)> = workspace.profiles.iter().map(|p| ("x".to_string(), p.id, p.name.clone())).collect();
+    let discord: Vec<(i64, String)> = if workspace.discord_accounts.is_empty() { vec![(0, "Discord".into())] } else { workspace.discord_accounts.iter().map(|a| (a.id, a.name.clone())).collect() };
+    jobs.extend(discord.into_iter().map(|(id, name)| ("discord".to_string(), id, name)));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut progress = BulkProgress { done: 0, total: jobs.len(), sent: 0, failed: Vec::new() };
+        for (kind, profile, name) in jobs {
+            match send_blocking(&app, &kind, owner, profile) {
+                Ok(n) => progress.sent += usize::from(n > 0),
+                Err(e) => progress.failed.push(format!("{name}: {e}")),
+            }
+            progress.done += 1;
+            let _ = app.emit("transfer-progress", progress.clone());
+        }
+        let _ = tx.send(progress);
+    });
+    rx.await.map_err(|_| "The send stopped.".to_string())
+}

@@ -11,6 +11,7 @@ mod auth;
 mod notify;
 mod pages;
 mod team;
+mod transfer;
 
 use artika_api::{Client, User, Workspace};
 use artika_store::Vault;
@@ -635,6 +636,7 @@ fn main() {
             });
             start_maintenance_check(app.handle().clone());
             notify::start(app.handle().clone());
+            transfer::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -654,6 +656,8 @@ fn main() {
             notify::inbox_read,
             notify::inbox_dismiss,
             notify::inbox_clear,
+            transfer::send_session,
+            transfer::send_all_sessions,
             team::team_users,
             team::admin_data,
             team::user_workspace,

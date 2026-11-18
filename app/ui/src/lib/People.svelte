@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, errorText, pageKey, type DirectoryUser, type PageKind, type SessionView, type Workspace } from './api';
+  import { api, errorText, events, pageKey, type DirectoryUser, type PageKind, type SessionView, type TransferProgress, type Workspace } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
   import PersonForm from './PersonForm.svelte';
@@ -28,6 +28,41 @@
   let workspaceError = $state<string | null>(null);
   let listError = $state<string | null>(null);
   let note = $state<string | null>(null);
+  let sending = $state<string | null>(null);
+  let progress = $state<TransferProgress | null>(null);
+  let sendError = $state<string | null>(null);
+
+  // Admins: send the sign-in stored on this PC for one profile, or for all of them.
+  async function send(kind: PageKind, profile: number, name: string, p: DirectoryUser) {
+    sending = `${kind}-${profile}`;
+    sendError = null;
+    try {
+      const r = await api.sendSession(kind, p.id, profile);
+      done(`Sent “${name}” to ${r.devices} ${r.devices === 1 ? 'device' : 'devices'}.`);
+    } catch (e) {
+      sendError = `${name}: ${errorText(e)}`;
+    } finally {
+      sending = null;
+    }
+  }
+
+  async function sendAll(p: DirectoryUser) {
+    sending = 'all';
+    sendError = null;
+    progress = { done: 0, total: 0, sent: 0, failed: [] };
+    const stop = await events.transferProgress(v => (progress = v));
+    try {
+      const r = await api.sendAllSessions(p.id);
+      done(`Sent ${r.sent} of ${r.total} sign-ins for ${displayName(p)}.`);
+      if (r.failed.length) sendError = r.failed.join(' · ');
+    } catch (e) {
+      sendError = errorText(e);
+    } finally {
+      stop();
+      sending = null;
+      progress = null;
+    }
+  }
 
   type Dialog =
     | { kind: 'person'; editing: DirectoryUser | null }
@@ -284,11 +319,13 @@
           <h3>{p.id === me.id ? 'Your workspace' : 'Workspace'}</h3>
           {#if admin}
             <div class="tools">
+              <button class="btn small" disabled={!!sending} onclick={() => sendAll(p)} title="Send every profile signed in on this PC to {displayName(p)}’s devices"><Icon name="send" size={15} /> {sending === 'all' && progress ? `Sending ${progress.done}/${progress.total}…` : 'Send all sign-ins'}</button>
               <button class="btn small" onclick={() => addProfile(p)}><Icon name="plus" size={15} /> X profile</button>
               <button class="btn small" onclick={() => discordName(p, null)}><Icon name="plus" size={15} /> Discord</button>
             </div>
           {/if}
         </div>
+        {#if sendError}<div class="error send-error">{sendError}</div>{/if}
         {#if workspaceError}<div class="error">{workspaceError}</div>
         {:else if !workspace}<p class="muted">Loading…</p>
         {:else}
@@ -302,6 +339,7 @@
                 <span class="nm">{x.name}</span>
                 {#if liveKeys.includes(pageKey(p.id, 'x', x.id))}<span class="chip accent">Open</span>{/if}
                 {#if admin}
+                  <button class="icon-btn" title="Send this sign-in to {displayName(p)}’s devices" aria-label="Send {x.name}" disabled={!!sending} onclick={() => send('x', x.id, x.name, p)}><Icon name={sending === `x-${x.id}` ? 'reload' : 'send'} size={15} /></button>
                   <button class="icon-btn" title="Rename" aria-label="Rename {x.name}" onclick={() => renameProfile(x.id, x.name)}><Icon name="edit" size={15} /></button>
                   <button class="icon-btn" title="Remove from {displayName(p)}" aria-label="Remove {x.name}" onclick={() => unassignProfile(p, x.id, x.name)}><Icon name="trash" size={15} /></button>
                 {/if}
@@ -313,6 +351,9 @@
                 <span class="dot discord"><Icon name="discord" size={12} /></span>
                 <span class="nm">{d.name}</span>
                 {#if liveKeys.includes(pageKey(p.id, 'discord', d.id))}<span class="chip accent">Open</span>{/if}
+                {#if admin}
+                  <button class="icon-btn" title="Send this sign-in to {displayName(p)}’s devices" aria-label="Send {d.name}" disabled={!!sending} onclick={() => send('discord', d.id, d.name, p)}><Icon name={sending === `discord-${d.id}` ? 'reload' : 'send'} size={15} /></button>
+                {/if}
                 {#if admin && d.id !== 0}
                   <button class="icon-btn" title="Rename" aria-label="Rename {d.name}" onclick={() => discordName(p, d.id, d.name)}><Icon name="edit" size={15} /></button>
                   <button class="icon-btn" title="Remove" aria-label="Remove {d.name}" onclick={() => removeDiscord(p, d.id, d.name)}><Icon name="trash" size={15} /></button>
@@ -321,7 +362,7 @@
               </li>
             {/each}
           </ul>
-          {#if p.id !== me.id}<p class="muted small">Pages you open here use {displayName(p)}’s own sign-ins, as on their PC.</p>{/if}
+          {#if p.id !== me.id}<p class="muted small">Pages you open here use {displayName(p)}’s own sign-ins, as on their PC.{#if admin} Sign in here, then send a sign-in to put it on their PC.{/if}</p>{/if}
         {/if}
       </section>
     {/if}
@@ -377,6 +418,7 @@
   .items li { display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 8px; border-radius: 10px; }
   .items li:hover { background: var(--hover); }
   .items .nm { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .send-error { margin-bottom: 10px; }
   .dot { flex: none; width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center; color: #fff; }
   .dot.x { background: #111; }
   .dot.discord { background: #5865f2; }

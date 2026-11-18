@@ -134,6 +134,13 @@ export interface InboxView {
   counts: Record<string, number>;
 }
 
+export interface TransferProgress {
+  done: number;
+  total: number;
+  sent: number;
+  failed: string[];
+}
+
 export const pageKey = (userId: number, kind: PageKind, id: number) => (kind === 'x' ? `x-u${userId}-p${id}` : `d-u${userId}-a${id}`);
 
 export const api = {
@@ -153,6 +160,9 @@ export const api = {
   inboxRead: (id?: number) => invoke<void>('inbox_read', { id: id ?? null }),
   inboxDismiss: (id: number) => invoke<void>('inbox_dismiss', { id }),
   inboxClear: () => invoke<void>('inbox_clear'),
+  /** Admins: send a profile's sign-in (as stored on this PC) to the person's devices. */
+  sendSession: (kind: PageKind, owner: number, profile: number) => invoke<{ devices: number }>('send_session', { kind, owner, profile }),
+  sendAllSessions: (owner: number) => invoke<TransferProgress>('send_all_sessions', { owner }),
   teamUsers: () => invoke<DirectoryUser[]>('team_users'),
   adminData: () => invoke<AdminData>('admin_data'),
   userWorkspace: (userId: number) => invoke<Workspace>('user_workspace', { userId }),
@@ -166,6 +176,7 @@ export const events = {
   forcedLogout: (fn: (reason: string) => void): Promise<UnlistenFn> => listen<string>('forced-logout', e => fn(e.payload)),
   connection: (fn: (online: boolean) => void): Promise<UnlistenFn> => listen<boolean>('connection', e => fn(e.payload)),
   blocked: (fn: (url: string) => void): Promise<UnlistenFn> => listen<string>('blocked', e => fn(e.payload)),
+  transferProgress: (fn: (v: TransferProgress) => void): Promise<UnlistenFn> => listen<TransferProgress>('transfer-progress', e => fn(e.payload)),
   inbox: (fn: (v: InboxView) => void): Promise<UnlistenFn> => listen<InboxView>('inbox', e => fn(e.payload)),
   /** A shortcut pressed inside a page: home, address, profile-1..9. */
   shortcut: (fn: (name: string) => void): Promise<UnlistenFn> => listen<string>('shortcut', e => fn(e.payload)),

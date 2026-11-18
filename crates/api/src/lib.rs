@@ -235,6 +235,23 @@ pub struct ActionResult {
     pub message: Option<String>,
 }
 
+/// A device that may receive a profile's session, with its transfer public key (SPKI PEM).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct RecipientKey {
+    pub device_id: String,
+    pub public_key: String,
+}
+
+/// One encrypted session for one device.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct OutgoingBundle {
+    pub device_id: String,
+    pub envelope: serde_json::Value,
+}
+
+/// The server accepts at most this many bundles per request.
+pub const MAX_BUNDLES_PER_REQUEST: usize = 100;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Health {
 
@@ -406,6 +423,59 @@ impl Client {
 
     pub async fn admin_action(&self, action: &AdminAction) -> Result<ActionResult> {
         Self::checked(Self::send(self.app_auth(self.http.post(self.url("/api/app/admin/action")?))?.json(action)).await)
+    }
+
+    /// Devices that may receive `user_id`'s X profile `profile_id` (admins only): that user's,
+    /// their managers' and admins' enrolled devices.
+    pub async fn session_keys(&self, user_id: i64, profile_id: i64) -> Result<Vec<RecipientKey>> {
+        self.recipient_keys(&format!("/api/app/session-keys?user_id={user_id}&profile_id={profile_id}")).await
+    }
+
+    /// The same for a Discord account (`profile_id` 0 = the user's default Discord).
+    pub async fn discord_session_keys(&self, user_id: i64, profile_id: i64) -> Result<Vec<RecipientKey>> {
+        self.recipient_keys(&format!("/api/app/discord-session-keys?user_id={user_id}&profile_id={profile_id}")).await
+    }
+
+    async fn recipient_keys(&self, path: &str) -> Result<Vec<RecipientKey>> {
+        #[derive(Deserialize)]
+        struct Keys {
+            #[serde(default)]
+            devices: Vec<RecipientKey>,
+        }
+        let keys: Keys = Self::send(self.app_auth(self.http.get(self.url(path)?))?).await?;
+        Ok(keys.devices)
+    }
+
+    /// Stores encrypted X sessions (at most 100 per call). Returns how many devices got one.
+    pub async fn save_session_bundles(&self, user_id: i64, profile_id: i64, bundles: &[OutgoingBundle]) -> Result<usize> {
+        self.save_bundles("/api/app/session-bundles", user_id, profile_id, bundles).await
+    }
+
+    pub async fn save_discord_session_bundles(&self, user_id: i64, profile_id: i64, bundles: &[OutgoingBundle]) -> Result<usize> {
+        self.save_bundles("/api/app/discord-session-bundles", user_id, profile_id, bundles).await
+    }
+
+    async fn save_bundles(&self, path: &str, user_id: i64, profile_id: i64, bundles: &[OutgoingBundle]) -> Result<usize> {
+        #[derive(Deserialize)]
+        struct Saved {
+            #[serde(default)]
+            success: bool,
+            #[serde(default)]
+            devices: usize,
+            #[serde(default)]
+            message: Option<String>,
+        }
+        let body = serde_json::json!({ "user_id": user_id, "profile_id": profile_id, "bundles": bundles });
+        let saved: Saved = Self::send(self.app_auth(self.http.post(self.url(path)?))?.json(&body)).await?;
+        if !saved.success {
+            return Err(ApiError::Rejected { message: saved.message.unwrap_or_else(|| "The server refused the session".into()) });
+        }
+        Ok(saved.devices)
+    }
+
+    /// This device's encrypted Discord session for `user_id`'s Discord account `profile_id`.
+    pub async fn discord_session_bundle(&self, user_id: i64, profile_id: i64) -> Result<SessionBundle> {
+        Self::send(self.app_auth(self.http.get(self.url(&format!("/api/client/discord-session-bundle?user_id={user_id}&profile_id={profile_id}"))?))?).await
     }
 
     fn checked(result: Result<ActionResult>) -> Result<ActionResult> {

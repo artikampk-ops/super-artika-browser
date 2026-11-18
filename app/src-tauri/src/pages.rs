@@ -30,6 +30,48 @@ pub enum PageEvent {
 
 pub type Events = Arc<dyn Fn(PageEvent) + Send + Sync>;
 
+/// A cookie in the format 1.3.14 (Electron) uses inside session-transfer envelopes, so
+/// either app can read what the other sends.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PageCookie {
+    pub name: String,
+    pub value: String,
+    /// ".x.com" for a domain cookie (sent to subdomains too), "x.com" for a host-only one.
+    pub domain: String,
+    #[serde(default = "root_path")]
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default, rename = "httpOnly")]
+    pub http_only: bool,
+    /// Seconds since 1970; none for a session cookie.
+    #[serde(default, rename = "expirationDate", skip_serializing_if = "Option::is_none")]
+    pub expires: Option<f64>,
+    /// "no_restriction", "lax", "strict" or "unspecified".
+    #[serde(default, rename = "sameSite", skip_serializing_if = "Option::is_none")]
+    pub same_site: Option<String>,
+    #[serde(default, rename = "hostOnly")]
+    pub host_only: bool,
+    #[serde(default)]
+    pub session: bool,
+}
+
+fn root_path() -> String {
+    "/".into()
+}
+
+impl PageCookie {
+    /// The domain as the cookie store wants it: a leading dot unless host-only.
+    pub fn store_domain(&self) -> String {
+        let bare = self.domain.trim_start_matches('.');
+        if self.host_only {
+            bare.to_string()
+        } else {
+            format!(".{bare}")
+        }
+    }
+}
+
 pub struct PageSpec {
     pub key: String,
     pub label: String,
@@ -100,7 +142,19 @@ pub fn run_script(app: &AppHandle, label: &str, js: &str, done: impl FnOnce(Opti
 /// The cookies (name, value) the page's profile has for `url`, HTTP-only ones included.
 /// Blocks; never call it on the main thread.
 pub fn cookies(app: &AppHandle, label: &str, url: &str) -> Vec<(String, String)> {
-    engine::cookies(app, label, url)
+    read_cookies(app, label, url).into_iter().map(|c| (c.name, c.value)).collect()
+}
+
+/// Every cookie the page's profile has for `url`, with all attributes. Blocks; never call
+/// it on the main thread.
+pub fn read_cookies(app: &AppHandle, label: &str, url: &str) -> Vec<PageCookie> {
+    engine::read_cookies(app, label, url)
+}
+
+/// Deletes `remove` then stores `add` in the page's profile. Blocks; never call it on the
+/// main thread.
+pub fn write_cookies(app: &AppHandle, label: &str, remove: &[PageCookie], add: &[PageCookie]) -> Result<(), String> {
+    engine::write_cookies(app, label, remove.to_vec(), add.to_vec())
 }
 
 /// Moves keyboard focus into the page.
@@ -265,18 +319,140 @@ mod engine {
         });
     }
 
-    pub fn cookies(app: &AppHandle, label: &str, url: &str) -> Vec<(String, String)> {
+    // Cookies go through WebView2's cookie manager directly: wry's helpers pass the domain
+    // through the cookie crate, which drops the leading dot and so turns domain cookies
+    // (".x.com", needed on api.x.com and upload.x.com) into host-only ones.
+    mod native {
+        use super::super::PageCookie;
+        use webview2_com::Microsoft::Web::WebView2::Win32::*;
+        use webview2_com::{take_pwstr, wait_with_pump, GetCookiesCompletedHandler};
+        use windows::core::{Interface, BOOL, HSTRING, PWSTR};
+        use windows::Win32::Foundation::E_UNEXPECTED;
+        use wry::{WebView, WebViewExtWindows};
+
+        fn manager(w: &WebView) -> windows::core::Result<ICoreWebView2CookieManager> {
+            unsafe { w.webview().cast::<ICoreWebView2_2>()?.CookieManager() }
+        }
+
+        unsafe fn read(cookie: &ICoreWebView2Cookie) -> windows::core::Result<PageCookie> {
+            let text = |f: &dyn Fn(*mut PWSTR) -> windows::core::Result<()>| -> windows::core::Result<String> {
+                let mut p = PWSTR::null();
+                f(&mut p)?;
+                Ok(take_pwstr(p))
+            };
+            let name = text(&|p| cookie.Name(p))?;
+            let value = text(&|p| cookie.Value(p))?;
+            let domain = text(&|p| cookie.Domain(p))?;
+            let path = text(&|p| cookie.Path(p))?;
+            let (mut http_only, mut secure, mut session) = (BOOL::default(), BOOL::default(), BOOL::default());
+            cookie.IsHttpOnly(&mut http_only)?;
+            cookie.IsSecure(&mut secure)?;
+            cookie.IsSession(&mut session)?;
+            let mut expires = -1.0;
+            cookie.Expires(&mut expires)?;
+            let mut same_site = COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX;
+            cookie.SameSite(&mut same_site)?;
+            let same_site = match same_site {
+                COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT => "strict",
+                COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE => "no_restriction",
+                _ => "lax",
+            };
+            let session = session.as_bool() || expires < 0.0;
+            Ok(PageCookie {
+                host_only: !domain.starts_with('.'),
+                name,
+                value,
+                domain,
+                path: if path.is_empty() { "/".into() } else { path },
+                secure: secure.as_bool(),
+                http_only: http_only.as_bool(),
+                expires: if session { None } else { Some(expires) },
+                same_site: Some(same_site.into()),
+                session,
+            })
+        }
+
+        unsafe fn build(manager: &ICoreWebView2CookieManager, c: &PageCookie) -> windows::core::Result<ICoreWebView2Cookie> {
+            let cookie = manager.CreateCookie(&HSTRING::from(c.name.as_str()), &HSTRING::from(c.value.as_str()), &HSTRING::from(c.store_domain()), &HSTRING::from(c.path.as_str()))?;
+            cookie.SetIsHttpOnly(c.http_only)?;
+            cookie.SetIsSecure(c.secure)?;
+            if let Some(expires) = c.expires {
+                cookie.SetExpires(expires)?;
+            }
+            match c.same_site.as_deref() {
+                Some("strict") => cookie.SetSameSite(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT)?,
+                Some("no_restriction") => cookie.SetSameSite(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE)?,
+                Some("lax") => cookie.SetSameSite(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX)?,
+                _ => {}
+            }
+            Ok(cookie)
+        }
+
+        pub fn get(w: &WebView, url: &str) -> Result<Vec<PageCookie>, String> {
+            let manager = manager(w).map_err(|e| e.to_string())?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            unsafe {
+                manager
+                    .GetCookies(
+                        &HSTRING::from(url),
+                        &GetCookiesCompletedHandler::create(Box::new(move |error, list| {
+                            let result = (|| {
+                                error?;
+                                let mut out = Vec::new();
+                                if let Some(list) = list {
+                                    let mut count = 0;
+                                    list.Count(&mut count)?;
+                                    for i in 0..count {
+                                        if let Ok(cookie) = read(&list.GetValueAtIndex(i)?) {
+                                            out.push(cookie);
+                                        }
+                                    }
+                                }
+                                Ok(out)
+                            })();
+                            tx.send(result).map_err(|_| windows::core::Error::from(E_UNEXPECTED))
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            wait_with_pump(rx).map_err(|e| e.to_string())?.map_err(|e: windows::core::Error| e.to_string())
+        }
+
+        pub fn write(w: &WebView, remove: &[PageCookie], add: &[PageCookie]) -> Result<(), String> {
+            let manager = manager(w).map_err(|e| e.to_string())?;
+            unsafe {
+                for c in remove {
+                    manager
+                        .DeleteCookiesWithDomainAndPath(&HSTRING::from(c.name.as_str()), &HSTRING::from(c.store_domain()), &HSTRING::from(c.path.as_str()))
+                        .map_err(|e| e.to_string())?;
+                }
+                for c in add {
+                    let cookie = build(&manager, c).map_err(|e| e.to_string())?;
+                    manager.AddOrUpdateCookie(&cookie).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub fn read_cookies(app: &AppHandle, label: &str, url: &str) -> Vec<super::PageCookie> {
         let (label, url) = (label.to_string(), url.to_string());
         on_main(app, move || {
             let mut out = Vec::new();
-            with_page(&label, |w| {
-                if let Ok(list) = w.cookies_for_url(&url) {
-                    out = list.iter().map(|c| (c.name().to_string(), c.value().to_string())).collect();
-                }
-            });
+            with_page(&label, |w| out = native::get(w, &url).unwrap_or_default());
             out
         })
         .unwrap_or_default()
+    }
+
+    pub fn write_cookies(app: &AppHandle, label: &str, remove: Vec<super::PageCookie>, add: Vec<super::PageCookie>) -> Result<(), String> {
+        let label = label.to_string();
+        on_main(app, move || {
+            let mut result = Err("the page is gone".to_string());
+            with_page(&label, |w| result = native::write(w, &remove, &add));
+            result
+        })
+        .unwrap_or_else(|| Err("the window did not respond".into()))
     }
 }
 
@@ -475,11 +651,91 @@ mod engine {
         });
     }
 
-    pub fn cookies(app: &AppHandle, label: &str, url: &str) -> Vec<(String, String)> {
-        let (Some(webview), Ok(url)) = (app.get_webview(label), Url::parse(url)) else { return Vec::new() };
-        webview
-            .cookies_for_url(url)
-            .map(|list| list.iter().map(|c| (c.name().to_string(), c.value().to_string())).collect())
-            .unwrap_or_default()
+    // Cookies go through WebKit's cookie manager directly (libsoup cookies keep the
+    // domain exactly, unlike the cookie crate used by Tauri's helpers).
+    fn cookie_manager(label: &str) -> Option<webkit2gtk::CookieManager> {
+        use webkit2gtk::WebContextExt;
+        WIDGETS.with(|w| w.borrow().get(label).and_then(|v| v.context()).and_then(|c| c.cookie_manager()))
+    }
+
+    fn from_soup(mut c: soup::Cookie) -> Option<super::PageCookie> {
+        let domain = c.domain()?.to_string();
+        let expires = c.expires().map(|d| d.to_unix() as f64);
+        let same_site = match c.same_site_policy() {
+            soup::SameSitePolicy::Strict => "strict",
+            soup::SameSitePolicy::Lax => "lax",
+            _ => "no_restriction",
+        };
+        Some(super::PageCookie {
+            name: c.name()?.to_string(),
+            value: c.value().map(|v| v.to_string()).unwrap_or_default(),
+            host_only: !domain.starts_with('.'),
+            domain,
+            path: c.path().map(|p| p.to_string()).unwrap_or_else(|| "/".into()),
+            secure: c.is_secure(),
+            http_only: c.is_http_only(),
+            session: expires.is_none(),
+            expires,
+            same_site: Some(same_site.into()),
+        })
+    }
+
+    fn to_soup(c: &super::PageCookie) -> soup::Cookie {
+        let mut cookie = soup::Cookie::new(&c.name, &c.value, &c.store_domain(), &c.path, -1);
+        cookie.set_http_only(c.http_only);
+        cookie.set_secure(c.secure);
+        if let Some(expires) = c.expires.and_then(|e| gtk::glib::DateTime::from_unix_utc(e as i64).ok()) {
+            cookie.set_expires(&expires);
+        }
+        match c.same_site.as_deref() {
+            Some("strict") => cookie.set_same_site_policy(soup::SameSitePolicy::Strict),
+            Some("lax") => cookie.set_same_site_policy(soup::SameSitePolicy::Lax),
+            Some("no_restriction") => cookie.set_same_site_policy(soup::SameSitePolicy::None),
+            _ => {}
+        }
+        cookie
+    }
+
+    const COOKIE_TIMEOUT: Duration = Duration::from_secs(15);
+
+    pub fn read_cookies(app: &AppHandle, label: &str, url: &str) -> Vec<super::PageCookie> {
+        use webkit2gtk::CookieManagerExt;
+        let (label, url) = (label.to_string(), url.to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = app.run_on_main_thread(move || match cookie_manager(&label) {
+            Some(manager) => manager.cookies(&url, None::<&gtk::gio::Cancellable>, move |result| {
+                let _ = tx.send(result.map(|list| list.into_iter().filter_map(from_soup).collect()).unwrap_or_default());
+            }),
+            None => drop(tx.send(Vec::new())),
+        });
+        rx.recv_timeout(COOKIE_TIMEOUT).unwrap_or_default()
+    }
+
+    pub fn write_cookies(app: &AppHandle, label: &str, remove: Vec<super::PageCookie>, add: Vec<super::PageCookie>) -> Result<(), String> {
+        use webkit2gtk::CookieManagerExt;
+        let label = label.to_string();
+        let total = remove.len() + add.len();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let _ = app.run_on_main_thread(move || {
+            let Some(manager) = cookie_manager(&label) else {
+                let _ = tx.send(Err("the page is gone".into()));
+                return;
+            };
+            if total == 0 {
+                let _ = tx.send(Ok(()));
+            }
+            for c in &remove {
+                let tx = tx.clone();
+                manager.delete_cookie(&mut to_soup(c), None::<&gtk::gio::Cancellable>, move |r| drop(tx.send(r.map_err(|e| e.to_string()))));
+            }
+            for c in &add {
+                let tx = tx.clone();
+                manager.add_cookie(&mut to_soup(c), None::<&gtk::gio::Cancellable>, move |r| drop(tx.send(r.map_err(|e| e.to_string()))));
+            }
+        });
+        for _ in 0..total.max(1) {
+            rx.recv_timeout(COOKIE_TIMEOUT).map_err(|_| "the cookie store did not answer".to_string())??;
+        }
+        Ok(())
     }
 }
