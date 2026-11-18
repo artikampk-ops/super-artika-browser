@@ -1,6 +1,6 @@
 [package]
 name = "super-artika"
-version = "0.8.0"
+version = "0.9.0"
 description = "Super ARTIKA Browser"
 edition = "2021"
 publish = false
@@ -22,6 +22,7 @@ artika-policy = { path = "../../crates/policy" }
 artika-store = { path = "../../crates/store" }
 artika-tabs = { path = "../../crates/tabs" }
 artika-transfer = { path = "../../crates/transfer" }
+artika-handover = { path = "../../crates/handover" }
 
 # Windows: X/Discord pages are wry child webviews sharing one WebView2 browser,
 # isolated by WebView2 profile names (see docs/M0-RESULTS.md). Same wry as tauri 2.12.

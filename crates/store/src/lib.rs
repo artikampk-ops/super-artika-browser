@@ -147,6 +147,18 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
+/// Unlocks a value protected for this OS user with `entropy` as its label (DPAPI on
+/// Windows; on Linux the value is stored as is in an owner-only file). Used for the
+/// hand-over key written by ARTIKA 1.3.15.
+pub fn os_unprotect(stored: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
+    protect::call_with(stored, false, entropy)
+}
+
+/// The counterpart of [`os_unprotect`].
+pub fn os_protect(raw: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
+    protect::call_with(raw, true, entropy)
+}
+
 #[cfg(windows)]
 mod protect {
     //! DPAPI, current-user scope.
@@ -159,8 +171,12 @@ mod protect {
     const ENTROPY: &[u8] = b"super-artika-vault-v1";
 
     fn call(input: &[u8], protect: bool) -> Result<Vec<u8>> {
+        call_with(input, protect, ENTROPY)
+    }
+
+    pub fn call_with(input: &[u8], protect: bool, entropy: &[u8]) -> Result<Vec<u8>> {
         let data_in = CRYPT_INTEGER_BLOB { cbData: input.len() as u32, pbData: input.as_ptr() as *mut u8 };
-        let entropy = CRYPT_INTEGER_BLOB { cbData: ENTROPY.len() as u32, pbData: ENTROPY.as_ptr() as *mut u8 };
+        let entropy = CRYPT_INTEGER_BLOB { cbData: entropy.len() as u32, pbData: entropy.as_ptr() as *mut u8 };
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
         // SAFETY: all pointers are valid for the duration of the call; the output buffer is
         // allocated by DPAPI and released with LocalFree below.
@@ -192,6 +208,9 @@ mod protect {
 mod protect {
     //! The key file itself is the protection (0600), as in 1.3.14's Linux fallback.
     use super::Result;
+    pub fn call_with(input: &[u8], _protect: bool, _entropy: &[u8]) -> Result<Vec<u8>> {
+        Ok(input.to_vec())
+    }
     pub fn protect(raw: &[u8]) -> Result<Vec<u8>> {
         Ok(raw.to_vec())
     }
@@ -209,6 +228,16 @@ mod tests {
         let mut n = [0u8; 8];
         OsRng.fill_bytes(&mut n);
         std::env::temp_dir().join(format!("artika-vault-test-{}", u64::from_le_bytes(n)))
+    }
+
+    #[test]
+    fn labelled_os_protection_round_trips_only_with_its_label() {
+        let stored = os_protect(b"handover-key", b"label-a").unwrap();
+        assert_eq!(os_unprotect(&stored, b"label-a").unwrap(), b"handover-key");
+        if cfg!(windows) {
+            assert_ne!(stored, b"handover-key");
+            assert!(os_unprotect(&stored, b"label-b").is_err());
+        }
     }
 
     #[test]

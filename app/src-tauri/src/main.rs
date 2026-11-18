@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auth;
+mod handover;
 mod idmanager;
 mod logins;
 mod notify;
@@ -193,8 +194,7 @@ fn create_page(app: &AppHandle, tab_id: u64, label: &str, url: &str) -> Result<(
             let mut script = INJECT.replacen("\"__ARTIKA_ROLE__\";", &format!("{};", serde_json::to_string(&role).unwrap()), 1);
             if tab.kind == "x" {
                 for part in X_UNFOLLOW {
-                    script.push('
-');
+                    script.push('\n');
                     script.push_str(part);
                 }
             }
@@ -622,6 +622,10 @@ fn main() {
     tauri::Builder::default()
         .setup(move |app| {
             let vault = Vault::open(data_dir(app.handle()).join("vault"))?;
+            // ARTIKA 1.3.15 may have left this PC's identity and sign-ins for us.
+            if let Some(message) = handover::import_on_start(app.handle(), &vault) {
+                eprintln!("{message}");
+            }
             app.manage(AppState { api: tokio::sync::Mutex::new(api), vault, session: Mutex::new(Session::default()), pages: Mutex::new(Pages::default()), inbox: Mutex::new(notify::Inbox::default()) });
 
             let window = WindowBuilder::new(app, "main").title("Super ARTIKA").inner_size(1280.0, 800.0).min_inner_size(900.0, 600.0).maximized(true).build()?;
@@ -653,6 +657,7 @@ fn main() {
             notify::start(app.handle().clone());
             transfer::start(app.handle().clone());
             upkeep::start(app.handle().clone());
+            handover::start(app.handle().clone());
             idmanager::register_shortcut(app.handle());
             Ok(())
         })

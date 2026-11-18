@@ -23,19 +23,19 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 use url::Url;
 
-const KEY_RECORD: &str = "transfer-key";
+pub(crate) const KEY_RECORD: &str = "transfer-key";
 const POLL: Duration = Duration::from_secs(15);
 const MAX_COOKIES: usize = 500;
 const DISCORD_CONTEXT: &str = "discord-profile-v2";
-const DISCORD_STORAGE_URL: &str = "https://discord.com/robots.txt";
+pub(crate) const DISCORD_STORAGE_URL: &str = "https://discord.com/robots.txt";
 
 static UTIL_PAGES: AtomicU64 = AtomicU64::new(1);
 
 // ---------------- the device key ----------------
 
 #[derive(Serialize, Deserialize)]
-struct KeyRecord {
-    private_pem: String,
+pub(crate) struct KeyRecord {
+    pub(crate) private_pem: String,
 }
 
 /// This PC's transfer key, created on first use and kept in the vault.
@@ -62,7 +62,7 @@ fn block<T>(f: impl std::future::Future<Output = T>) -> T {
 
 // ---------------- cookie checks ----------------
 
-fn belongs(cookie: &PageCookie, kind: &str) -> bool {
+pub(crate) fn belongs(cookie: &PageCookie, kind: &str) -> bool {
     let domain = cookie.domain.trim_start_matches('.').to_ascii_lowercase();
     let roots: &[&str] = if kind == "x" { &["x.com", "twitter.com"] } else { &["discord.com", "discordapp.com"] };
     roots.iter().any(|r| domain == *r || domain.ends_with(&format!(".{r}")))
@@ -123,7 +123,7 @@ fn verify_discord(token: &str) -> Check {
 // ---------------- running work in a profile's store ----------------
 
 /// Runs a script in a page and waits for its string result.
-fn script(app: &AppHandle, label: &str, js: &str, wait: Duration) -> Option<String> {
+pub(crate) fn script(app: &AppHandle, label: &str, js: &str, wait: Duration) -> Option<String> {
     let (tx, rx) = mpsc::channel();
     pages::run_script(app, label, js, move |r| drop(tx.send(r)));
     rx.recv_timeout(wait).ok().flatten()
@@ -131,7 +131,7 @@ fn script(app: &AppHandle, label: &str, js: &str, wait: Duration) -> Option<Stri
 
 /// Runs `work` with a page of profile `key`: a loaded tab if there is one, otherwise a
 /// hidden page at `url` that is closed afterwards.
-fn with_profile_page<T>(app: &AppHandle, key: &str, url: &str, need_url: bool, work: impl FnOnce(&str) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with_profile_page<T>(app: &AppHandle, key: &str, url: &str, need_url: bool, work: impl FnOnce(&str) -> Result<T, String>) -> Result<T, String> {
     let live = app.state::<AppState>().pages.lock().unwrap().tabs.all().iter().find(|t| t.key == key && t.live()).and_then(|t| t.label.clone());
     if let (Some(label), false) = (live.clone(), need_url) {
         return work(&label);
