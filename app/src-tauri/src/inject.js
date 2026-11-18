@@ -1,0 +1,123 @@
+/* Super ARTIKA: injected into every X and Discord page before the site's own scripts.
+ * No IPC: it only records events in window.__artikaSite for the app to read.
+ *  - account guard for fetch + XHR (same rules as crates/policy and 1.3.14 account-policy.js);
+ *    super_admin is exempt. Navigation is guarded natively as well.
+ *  - Notification hook and unread-count scan (inbox comes in M3)
+ *  - "page is always visible" override, as in 1.3.14 site-guard.js
+ * "__ARTIKA_ROLE__" below is replaced with the signed-in role (a JSON string) by the app.
+ */
+(() => {
+  if (window.__artikaSite) return;
+  const ROLE = "__ARTIKA_ROLE__";
+  const host = location.hostname.toLowerCase().replace(/\.$/, '');
+  const isX = /(^|\.)(x|twitter)\.com$/.test(host);
+  const isDiscord = /(^|\.)(discord|discordapp)\.com$/.test(host);
+  if (!isX && !isDiscord) return;
+  if (window.top !== window) return;
+
+  const events = [];
+  const push = (type, data) => {
+    events.push({ type, at: Date.now(), href: location.href, ...data });
+    if (events.length > 200) events.shift();
+  };
+  Object.defineProperty(window, '__artikaSite', {
+    value: Object.freeze({ drain: () => events.splice(0, events.length), engine: navigator.userAgent }),
+    configurable: false, enumerable: false, writable: false,
+  });
+  push('injected', { ua: navigator.userAgent });
+
+  try {
+    Object.defineProperty(Document.prototype, 'hidden', { configurable: true, get: () => false });
+    Object.defineProperty(Document.prototype, 'visibilityState', { configurable: true, get: () => 'visible' });
+    for (const type of ['visibilitychange', 'webkitvisibilitychange']) {
+      document.addEventListener(type, e => e.stopImmediatePropagation(), true);
+    }
+  } catch { /* left as reported */ }
+
+  // ---- request guard (same rules as account-policy.js isRestrictedAccountRequest) ----
+  const X_FIELDS = /(?:^|[?&{,\s"])"?(?:screen_name|username|email|email_address|phone|phone_number|password|current_password|new_password|password_confirmation)"?\s*[=:]/i;
+  const normPath = value => {
+    const url = new URL(value, location.href);
+    let path = url.pathname;
+    for (let i = 0; i < 3; i++) { try { const d = decodeURIComponent(path); if (d === path) break; path = d; } catch { break; } }
+    return path.replace(/\\/g, '/').replace(/\/{2,}/g, '/').toLowerCase();
+  };
+  const restricted = (value, method, body) => {
+    if (ROLE === 'super_admin') return false;
+    if (['GET', 'HEAD', 'OPTIONS'].includes(String(method || 'GET').toUpperCase())) return false;
+    let path;
+    try { path = normPath(value); } catch { return false; }
+    if (isX) {
+      if (/\/(?:account|account_settings)\/(?:update|change|deactivate|delete|remove)(?:\.|\/|$)/.test(path)
+        || /\/account\/(?:sessions|login_verification|password|change_password|email|phone|screen_name|username|deactivate)/.test(path)
+        || /\/(?:change_password|password_reset|change_email|change_phone|change_screen_name)(?:\.|\/|$)/.test(path)
+        || /\/graphql\/[^/]+\/[^/]*(?:updateaccount|changepassword|deactivateaccount|revokesession|logout|changeemail|changephone|changescreenname|changeusername)/.test(path)
+        || /\/account\/logout(?:\.|\/|$)/.test(path)) return true;
+      if (/\/(?:account|account_settings)\/settings(?:\.|\/|$)/.test(path)) {
+        if (typeof body !== 'string') return true;
+        let text = body;
+        try { text = decodeURIComponent(body.replace(/\+/g, ' ')); } catch { /* raw */ }
+        return X_FIELDS.test(text);
+      }
+      return false;
+    }
+    return /^\/api\/v\d+\/auth\/logout\/?$/.test(path)
+      || /^\/api\/v\d+\/users\/@me(?:$|\/(?:settings|settings-proto|profile|connections|mfa|delete|disable|password|billing|phone|email|consent)(?:\/|$))/.test(path);
+  };
+  const bodyText = body => {
+    if (body == null) return undefined;
+    if (typeof body === 'string') return body;
+    if (body instanceof URLSearchParams) return body.toString();
+    return undefined; // FormData / Blob / stream: unreadable, treated like 1.3.14 does
+  };
+
+  const nativeFetch = window.fetch;
+  window.fetch = function (input, init) {
+    try {
+      const url = typeof input === 'string' ? input : (input && input.url) || String(input);
+      const method = (init && init.method) || (input && input.method) || 'GET';
+      const body = init ? bodyText(init.body) : undefined;
+      if (restricted(url, method, body)) {
+        push('blocked-request', { via: 'fetch', method, url: String(url).slice(0, 200) });
+        return Promise.reject(new TypeError('Blocked by ARTIKA'));
+      }
+    } catch { /* fall through */ }
+    return nativeFetch.apply(this, arguments);
+  };
+  const open = XMLHttpRequest.prototype.open;
+  const send = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (method, url) {
+    this.__artika = { method, url: String(url) };
+    return open.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function (body) {
+    const info = this.__artika;
+    if (info && restricted(info.url, info.method, bodyText(body))) {
+      push('blocked-request', { via: 'xhr', method: info.method, url: info.url.slice(0, 200) });
+      setTimeout(() => { try { this.dispatchEvent(new ProgressEvent('error')); } catch { /* ignore */ } }, 0);
+      return;
+    }
+    return send.apply(this, arguments);
+  };
+
+  // ---- notifications ----
+  const NativeNotification = window.Notification;
+  function ArtikaNotification(title, options) {
+    push('notification', { title: String(title).slice(0, 120), body: String((options && options.body) || '').slice(0, 200) });
+    return { close() {}, addEventListener() {}, removeEventListener() {} };
+  }
+  ArtikaNotification.permission = 'granted';
+  ArtikaNotification.requestPermission = () => Promise.resolve('granted');
+  try { window.Notification = ArtikaNotification; } catch { /* read-only */ }
+  void NativeNotification;
+
+  // ---- unread counts from the title (every 4 s, as 1.3.14) ----
+  let lastCount = null;
+  setInterval(() => {
+    const match = /^\((\d+)\+?\)/.exec(document.title || '');
+    const count = match ? Number(match[1]) : 0;
+    if (count !== lastCount) { lastCount = count; push('badge', { count, title: document.title.slice(0, 80) }); }
+  }, 4000);
+
+  window.addEventListener('error', e => push('page-error', { message: String(e.message).slice(0, 200) }));
+})();

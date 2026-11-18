@@ -1,0 +1,32 @@
+[package]
+name = "super-artika"
+version = "0.1.0"
+description = "Super ARTIKA Browser"
+edition = "2021"
+publish = false
+license = "UNLICENSED"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2.12", features = ["unstable"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+tokio = { version = "1", features = ["sync", "time"] }
+artika-api = { path = "../../crates/api" }
+artika-policy = { path = "../../crates/policy" }
+artika-store = { path = "../../crates/store" }
+
+# Windows: X/Discord pages are wry child webviews sharing one WebView2 browser,
+# isolated by WebView2 profile names (see docs/M0-RESULTS.md). Same wry as tauri 2.12.
+[target.'cfg(windows)'.dependencies]
+wry = "0.57"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

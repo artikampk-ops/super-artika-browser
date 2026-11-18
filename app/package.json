@@ -1,0 +1,13 @@
+{
+  "name": "super-artika",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "tauri": "tauri",
+    "icons": "tauri icon ../assets/icon-512.png",
+    "build:ui": "npm --prefix ui ci && npm --prefix ui run build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.0"
+  }
+}

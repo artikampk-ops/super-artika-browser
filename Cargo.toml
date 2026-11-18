@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-# The M0 spike is a separate throwaway package with its own lockfile.
-exclude = ["spike"]
+# The M0 spike and the Tauri app are separate packages with their own lockfiles
+# (the app needs WebKitGTK and a built UI, which the crate tests do not).
+exclude = ["spike", "app"]
 
 [workspace.package]
 edition = "2021"
