@@ -4,6 +4,8 @@
 //   node cdp.cjs shot <urlPart> <file.png>
 //   node cdp.cjs login <username-env-key> <password-env-key>
 //   node cdp.cjs click "<button text>"   (first shell button whose text contains it)
+//   node cdp.cjs cookie-get <urlPart> <name>          (that page's profile cookie: domain and value)
+//   node cdp.cjs cookie-set <urlPart> <name> <value>  (as a .x.com domain cookie, test values only)
 //   node cdp.cjs key <urlPart> ctrl+t    (real key press in that page: ctrl/shift + letter, digit, Tab, F5)
 const fs = require('fs');
 const path = require('path');
@@ -56,6 +58,14 @@ const [cmd, a, b] = process.argv.slice(2);
     for (const type of ['rawKeyDown', 'keyUp']) await s.send('Input.dispatchKeyEvent', { type, modifiers: mods, key: name, code, windowsVirtualKeyCode: vk });
     s.close();
     console.log('pressed', b, 'in', a);
+  }
+  else if (cmd === 'cookie-get' || cmd === 'cookie-set') {
+    const s = await session(a);
+    if (cmd === 'cookie-set') await s.send('Network.setCookie', { name: b, value: process.argv[5], domain: '.x.com', path: '/', secure: true, httpOnly: true, expires: Math.floor(Date.now() / 1000) + 86400 });
+    const r = await s.send('Network.getCookies', { urls: ['https://x.com/'] });
+    s.close();
+    const found = (r.result.cookies || []).filter(k => k.name === b).map(k => `${k.domain} ${k.value}`);
+    console.log(found.length ? found.join(' ; ') : 'none');
   }
   else if (cmd === 'click') {
     const js = `(() => { const b = [...document.querySelectorAll('button')].find(b => b.innerText.trim().includes(${JSON.stringify(a)})); if (!b) return 'not found'; b.click(); return 'clicked ' + b.innerText.trim(); })()`;

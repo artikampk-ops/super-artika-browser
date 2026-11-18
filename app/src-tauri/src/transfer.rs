@@ -2,9 +2,8 @@
 //!
 //! - This PC has one RSA transfer key (kept in the encrypted vault); its public half is
 //!   registered with the server at every sign-in.
-//! - Receiving: every 15 s, for the signed-in user's own X profiles and Discord accounts
-//!   (and team members' profiles that have tabs here), fetch this device's encrypted
-//!   session; when it is newer than the last one installed, decrypt it and install it in
+//! - Receiving: every 15 s, for the signed-in user's own X profiles and Discord accounts,
+//!   fetch this device's encrypted session; when it is newer than the last one installed, decrypt it and install it in
 //!   that profile's own store. A failed install puts the previous sign-in back.
 //! - Sending (admins): take the sign-in of a profile as stored on this PC, encrypt it for
 //!   every device the server lists, and upload it in batches of 100.
@@ -315,21 +314,16 @@ fn targets(app: &AppHandle) -> Vec<Target> {
             out.push(Target { key, kind: kind.into(), profile, owner, name: name.into() });
         }
     };
-    let workspaces = std::iter::once(&view.workspace).chain(s.viewed.values());
-    let open: Vec<String> = state.pages.lock().unwrap().tabs.all().iter().map(|t| t.key.clone()).collect();
-    for ws in workspaces {
-        let own = ws.user_id == view.user.id;
-        for p in &ws.profiles {
-            if own || open.contains(&profile_key("x", ws.user_id, p.id)) {
-                add("x", p.id, ws.user_id, &p.name);
-            }
-        }
-        let discord: Vec<(i64, String)> = if ws.discord_accounts.is_empty() { vec![(0, "Discord".into())] } else { ws.discord_accounts.iter().map(|a| (a.id, a.name.clone())).collect() };
-        for (id, name) in discord {
-            if own || open.contains(&profile_key("discord", ws.user_id, id)) {
-                add("discord", id, ws.user_id, &name);
-            }
-        }
+    // Only the user's own profiles. Team members' profiles opened here are an admin's
+    // working copy (the admin sends from them); installing sends there would overwrite a
+    // fresh sign-in with an older one.
+    let ws = &view.workspace;
+    for p in &ws.profiles {
+        add("x", p.id, ws.user_id, &p.name);
+    }
+    let discord: Vec<(i64, String)> = if ws.discord_accounts.is_empty() { vec![(0, "Discord".into())] } else { ws.discord_accounts.iter().map(|a| (a.id, a.name.clone())).collect() };
+    for (id, name) in discord {
+        add("discord", id, ws.user_id, &name);
     }
     out
 }
@@ -375,16 +369,18 @@ pub fn start(app: AppHandle) {
                 let device_id = bundle.device_id.unwrap_or_else(|| device.clone());
                 let Ok(envelope) = serde_json::from_value::<Envelope>(envelope) else { continue };
                 let result = if target.kind == "x" {
-                    key.decrypt::<XPayload>(&envelope, &Context::x(target.owner, target.profile, &device_id)).map_err(|e| e.to_string()).and_then(|p| install_x(&app, &target.key, p).map(|_| ()))
+                    key.decrypt::<XPayload>(&envelope, &Context::x(target.owner, target.profile, &device_id)).map_err(|e| e.to_string()).and_then(|p| install_x(&app, &target.key, p))
                 } else {
-                    key.decrypt::<DiscordPayload>(&envelope, &Context::discord(target.owner, target.profile, &device_id)).map_err(|e| e.to_string()).and_then(|p| install_discord(&app, &target.key, p))
+                    key.decrypt::<DiscordPayload>(&envelope, &Context::discord(target.owner, target.profile, &device_id)).map_err(|e| e.to_string()).and_then(|p| install_discord(&app, &target.key, p).map(|_| true))
                 };
                 match result {
-                    Ok(()) => {
+                    Ok(changed) => {
                         retry_at.remove(&target.key);
                         synced.versions.insert(target.key.clone(), version);
                         dirty = true;
-                        received(&app, &target, None);
+                        if changed {
+                            received(&app, &target, None);
+                        }
                     }
                     // Temporary (Discord busy, storage slow): try again, 30 s up to 10 min.
                     Err(e) if e.starts_with("later: ") => {
