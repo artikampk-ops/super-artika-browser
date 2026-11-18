@@ -1,0 +1,54 @@
+// Drives Super ARTIKA's webviews through the WebView2 DevTools port (test use only).
+//   node cdp.cjs list
+//   node cdp.cjs eval <urlPart> "<js expression>"
+//   node cdp.cjs shot <urlPart> <file.png>
+//   node cdp.cjs login <username-env-key> <password-env-key>
+const fs = require('fs');
+const path = require('path');
+
+async function targets() {
+  return (await fetch('http://127.0.0.1:9222/json')).json();
+}
+
+async function session(urlPart) {
+  const list = (await targets()).filter(t => t.type === 'page' && t.url.includes(urlPart));
+  if (!list.length) throw new Error(`no page matching ${urlPart}`);
+  const ws = new WebSocket(list[0].webSocketDebuggerUrl);
+  await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; });
+  let id = 0;
+  const pending = new Map();
+  ws.onmessage = m => { const msg = JSON.parse(m.data); if (pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); } };
+  const send = (method, params = {}) => new Promise(ok => { const n = ++id; pending.set(n, ok); ws.send(JSON.stringify({ id: n, method, params })); });
+  return { send, close: () => ws.close() };
+}
+
+async function evaluate(urlPart, expression) {
+  const s = await session(urlPart);
+  const r = await s.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  s.close();
+  if (r.result?.exceptionDetails) throw new Error(JSON.stringify(r.result.exceptionDetails).slice(0, 400));
+  return r.result?.result?.value;
+}
+
+async function shot(urlPart, file) {
+  const s = await session(urlPart);
+  const r = await s.send('Page.captureScreenshot', { format: 'png' });
+  s.close();
+  fs.writeFileSync(file, Buffer.from(r.result.data, 'base64'));
+  return file;
+}
+
+const [cmd, a, b] = process.argv.slice(2);
+(async () => {
+  if (cmd === 'list') console.log((await targets()).map(t => `${t.type} ${t.url} ${t.title}`).join('\n'));
+  else if (cmd === 'eval') console.log(JSON.stringify(await evaluate(a, b)));
+  else if (cmd === 'shot') console.log(await shot(a, b));
+  else if (cmd === 'login') {
+    const env = JSON.parse(fs.readFileSync(path.join(__dirname, 'test-server.json'), 'utf8'));
+    const set = (sel, value) => `(() => { const el = document.querySelector(${JSON.stringify(sel)}); const proto = Object.getPrototypeOf(el); Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, ${JSON.stringify(value)}); el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`;
+    await evaluate('tauri.localhost', set('#username', env[a]));
+    await evaluate('tauri.localhost', set('#password', env[b]));
+    await evaluate('tauri.localhost', `document.querySelector('form').requestSubmit(), true`);
+    console.log('submitted sign-in for', a);
+  }
+})().catch(e => { console.error(e.message); process.exit(1); });

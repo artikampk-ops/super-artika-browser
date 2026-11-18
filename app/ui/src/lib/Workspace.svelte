@@ -94,7 +94,7 @@
     <div class="me">
       <div class="who">
         <strong>{name}</strong>
-        <span class="muted small">{session.user.role.replaceAll('_', ' ')} · v{version}</span>
+        <span class="muted small"><span class="role">{session.user.role.replaceAll('_', ' ')}</span> · v{version}</span>
       </div>
       <ThemeSwitch />
       <button class="icon-btn" onclick={onSignOut} title="Sign out" aria-label="Sign out"><Icon name="logout" /></button>
@@ -141,7 +141,8 @@
   .me { display: flex; align-items: center; gap: 4px; border-top: 1px solid var(--line); padding: 12px 4px 0; }
   .who { flex: 1; display: grid; min-width: 0; padding-left: 6px; }
   .who strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .small { font-size: 11px; text-transform: capitalize; }
+  .small { font-size: 11px; }
+  .role { text-transform: capitalize; }
   .main { display: grid; grid-template-rows: 48px 1fr; min-width: 0; min-height: 0; }
   .toolbar { display: flex; align-items: center; gap: 4px; padding: 0 10px; border-bottom: 1px solid var(--line); background: var(--side); }
   .title { flex: 1; display: flex; align-items: baseline; gap: 8px; padding-left: 8px; min-width: 0; }
