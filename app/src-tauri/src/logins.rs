@@ -126,11 +126,12 @@ pub fn forget_login(state: State<'_, AppState>, service: String, profile: i64) -
     state.vault.put(&source_record(me), &logins).map_err(|e| e.to_string())
 }
 
-/// Login pages, as 1.3.14 (workspace-input-preload.js loginService).
+/// Login pages: 1.3.14's, plus where X sends signed-out users today (its start page and
+/// /i/jf/onboarding/web). The page itself only fills a visible login form.
 fn is_login_page(kind: &str, url: &str) -> bool {
     let Ok(url) = url::Url::parse(url) else { return false };
     match kind {
-        "x" => url.origin().ascii_serialization() == "https://x.com" && matches!(url.path(), "/login" | "/i/flow/login"),
+        "x" => url.origin().ascii_serialization() == "https://x.com" && matches!(url.path(), "/" | "/login" | "/i/flow/login" | "/i/jf/onboarding/web"),
         _ => url.origin().ascii_serialization() == "https://discord.com" && url.path() == "/login",
     }
 }

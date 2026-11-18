@@ -7,6 +7,8 @@ use tauri::{AppHandle, LogicalPosition, Manager, State, WebviewUrl, WebviewWindo
 
 const LABEL: &str = "idmanager";
 
+/// Shows, hides or creates the window. Never call it on the main thread: creating a
+/// window there waits for the main thread itself (Windows deadlock).
 pub fn toggle(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(LABEL) {
         if window.is_visible().unwrap_or(false) {
@@ -48,13 +50,15 @@ pub fn register_shortcut(app: &AppHandle) {
     }
     let _ = app.global_shortcut().on_shortcut("alt+space", |app, _shortcut, event| {
         if event.state == ShortcutState::Pressed {
-            toggle(app);
+            // The shortcut arrives on the main thread.
+            let app = app.clone();
+            std::thread::spawn(move || toggle(&app));
         }
     });
 }
 
 #[tauri::command]
-pub fn toggle_id_manager(app: AppHandle) {
+pub async fn toggle_id_manager(app: AppHandle) {
     toggle(&app);
 }
 

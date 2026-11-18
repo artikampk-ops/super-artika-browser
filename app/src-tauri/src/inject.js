@@ -155,11 +155,13 @@
   // ---- login autofill (as 1.3.14 workspace-input-preload.js) ----
   // Only the named service's top-level login form, each step once, only with a login the
   // app provided for this profile.
+  // X's sign-in form also appears on its start page and /i/jf/onboarding/web now.
   const loginService = () => {
     if (location.origin === 'https://discord.com' && location.pathname === '/login') return 'discord';
-    if (location.origin === 'https://x.com' && ['/login', '/i/flow/login'].includes(location.pathname)) return 'x';
+    if (location.origin === 'https://x.com' && ['/', '/login', '/i/flow/login', '/i/jf/onboarding/web'].includes(location.pathname)) return 'x';
     return null;
   };
+  const visible = el => !!el && el.isConnected && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
   const completed = new Set();
   let lastService = null;
   setInterval(() => {
@@ -167,8 +169,8 @@
       const service = loginService();
       if (service !== lastService) { lastService = service; completed.clear(); }
       if (!service || !provided || provided.service !== service) return;
-      const identifier = document.querySelector(service === 'discord' ? 'input[name="email"]' : 'input[autocomplete="username"]');
-      const password = document.querySelector('input[type="password"]');
+      const identifier = [...document.querySelectorAll(service === 'discord' ? 'input[name="email"]' : 'input[autocomplete~="username"]')].find(visible) || null;
+      const password = [...document.querySelectorAll('input[type="password"]')].find(visible) || null;
       const step = password ? 'password' : 'username';
       if (completed.has(step) || (!identifier && !password) || (service === 'discord' && (!identifier || !password))) return;
       if (service === 'x' && password && !completed.has('username')) return;
@@ -184,8 +186,8 @@
       completed.add(step);
       if (service === 'discord') { if (field.form) field.form.requestSubmit(); }
       else {
-        const caption = password ? 'log in' : 'next';
-        const button = [...document.querySelectorAll('button,[role="button"]')].find(b => b.textContent.trim().toLowerCase() === caption);
+        const captions = password ? ['log in'] : ['next', 'continue'];
+        const button = [...document.querySelectorAll('button,[role="button"]')].find(b => visible(b) && captions.includes(b.textContent.trim().toLowerCase()));
         if (button) button.click();
       }
     } catch { /* the page changed under us */ }
