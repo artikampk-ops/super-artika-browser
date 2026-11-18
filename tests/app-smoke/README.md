@@ -45,3 +45,31 @@ Signed in as the team lead:
 - They can unlock their employee.
 - The account guard still applies on the employee's X page: the password page is redirected
   and account-settings requests are blocked.
+
+## 0.3–0.6 runs (18–19 Nov 2026)
+
+Linux (WSL Ubuntu 22.04, WebKitGTK 2.50.4) with `linux-suspend.sh`, driven by xdotool:
+- Pages sit in the content area beside the sidebar (Tauri stacks child webviews on Linux;
+  the app places them itself).
+- Opening a 4th X profile suspends the oldest. Its WebKit network process (~100 MB) is
+  ended and comes back when the profile opens again. Its cookies stay on disk.
+- The Ctrl+1–4 shortcuts work while an X page has the keyboard.
+- WSLg gives a window the keyboard only when it opens, so `login` restarts the app.
+
+Windows (CDP driver):
+- Tabs: Ctrl+T, Ctrl+W, Ctrl+Tab and Ctrl+L pressed inside the X page work, and a page's
+  `window.open` becomes a tab. The budget suspends the least recently used tab. Tabs
+  come back, asleep, after a restart.
+- Notifications: a page `Notification` reaches the Inbox within 4 s. "(3) Home / X" in
+  the title shows as 3 beside the profile.
+
+Session transfer, using test cookies (`auth_token`, `artika_marker`):
+- The owner (admin) on Windows sends the team lead's X Alpha.
+- It is received both by the team lead on Linux (WSL) and by the team lead on Windows.
+- In both cases it replaced a different local copy, kept the `.x.com` domain, and stayed
+  HttpOnly.
+- X deletes a fake `auth_token` as soon as an X page loads, so the check uses the marker
+  cookie.
+
+Not covered (needs real accounts): sending a Discord sign-in, and X's unread count for
+suspended profiles.

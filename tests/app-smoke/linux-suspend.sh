@@ -4,6 +4,9 @@
 #   bash linux-suspend.sh start <deb>   install the package and start the app
 #   (approve the device: node seed.cjs approve)
 #   bash linux-suspend.sh run           sign in as the team lead and open 4 X profiles
+#   bash linux-suspend.sh login         restart the app (data kept) and sign in as the team lead
+#                                       (WSLg gives a window the keyboard only when it opens)
+#   bash linux-suspend.sh cookie <profile-key> <name>   that cookie from the profile's store
 #   bash linux-suspend.sh stop
 set -u
 cd "$(dirname "$0")"
@@ -43,5 +46,14 @@ case "$1" in
     echo "  x.com cookies kept on disk for profile 1: $(grep -c 'x.com' "$DATA/profiles/x-u2-p1/cookies" 2>/dev/null)"
     key ctrl+1; sleep 12; snapshot "profile 1 opened again"
     import -window "$(xdotool search --name 'Super ARTIKA' | head -1)" /tmp/super-artika.png 2>/dev/null && echo "  screenshot /tmp/super-artika.png" ;;
+  login)
+    pkill -x super-artika; sleep 1
+    ARTIKA_SERVER_URL=http://127.0.0.1:8787 setsid -f super-artika >> "$LOG" 2>&1 < /dev/null
+    sleep 8
+    user=$(python3 -c 'import json;print(json.load(open("test-server.json"))["EMPLOYEE_USER"])')
+    pass=$(python3 -c 'import json;print(json.load(open("test-server.json"))["EMPLOYEE_PASSWORD"])')
+    click 1390 502; xdotool type --delay 30 "$user"; key Tab; xdotool type --delay 30 "$pass"; key Return
+    sleep 5; echo "signed in" ;;
+  cookie) awk -F'	' -v n="$3" '$6 == n { print $1, $6, $7 }' "$DATA/profiles/$2/cookies" 2>/dev/null || echo "no cookie file" ;;
   stop) pkill -f super-artika; echo stopped ;;
 esac
