@@ -15,9 +15,20 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
 use url::Url;
+
+/// What a page reports back. Called on the main thread; must not block.
+pub enum PageEvent {
+    /// The page's address and/or title changed.
+    Changed { label: String, url: Option<String>, title: Option<String> },
+    /// The page asked for a new window (window.open, target=_blank). It is never opened as
+    /// a window; the app decides (a new tab, or an ARTIKA shortcut).
+    NewWindow { label: String, url: Url },
+}
+
+pub type Events = Arc<dyn Fn(PageEvent) + Send + Sync>;
 
 pub struct PageSpec {
     pub key: String,
@@ -26,6 +37,7 @@ pub struct PageSpec {
     /// Linux: this profile's own data folder.
     pub data_dir: PathBuf,
     pub init_script: String,
+    pub events: Events,
 }
 
 static LABELS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -72,9 +84,14 @@ pub fn eval(app: &AppHandle, label: &str, js: &str) {
     engine::eval(app, label, js);
 }
 
+/// Moves keyboard focus into the page.
+pub fn focus(app: &AppHandle, label: &str) {
+    engine::focus(app, label);
+}
+
 #[cfg(windows)]
 mod engine {
-    use super::PageSpec;
+    use super::{PageEvent, PageSpec};
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::sync::mpsc;
@@ -122,15 +139,42 @@ mod engine {
         let profile: String = format!("artika-{}", spec.key).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(64).collect();
         let udf = super::shared_user_data(app);
         let handle = app.clone();
+        let events = spec.events.clone();
         on_main(app, move || -> Result<(), String> {
             let window = handle.get_window("main").ok_or("no main window")?;
             let mut context = WebContext::new(Some(udf));
+            let (title_events, title_label, title_app) = (events.clone(), label.clone(), handle.clone());
+            let (load_events, load_label) = (events.clone(), label.clone());
+            let (popup_events, popup_label) = (events, label.clone());
             let webview = WebViewBuilder::new_with_web_context(&mut context)
                 .with_url(url)
                 .with_visible(false)
                 .with_bounds(rect((0.0, 0.0, 10.0, 10.0)))
                 .with_initialization_script(script)
                 .with_navigation_handler(move |target| Url::parse(&target).map(|u| on_navigation(&u)).unwrap_or(true))
+                .with_document_title_changed_handler(move |title| {
+                    title_events(PageEvent::Changed { label: title_label.clone(), url: None, title: Some(title) });
+                    // X changes its title on in-page navigation, so read the address too.
+                    let (events, label) = (title_events.clone(), title_label.clone());
+                    later(&title_app, move || {
+                        with_page(&label, |w| {
+                            if let Ok(url) = w.url() {
+                                events(PageEvent::Changed { label: label.clone(), url: Some(url), title: None });
+                            }
+                        })
+                    });
+                })
+                .with_on_page_load_handler(move |event, url| {
+                    if matches!(event, wry::PageLoadEvent::Finished) {
+                        load_events(PageEvent::Changed { label: load_label.clone(), url: Some(url), title: None });
+                    }
+                })
+                .with_new_window_req_handler(move |url, _features| {
+                    if let Ok(url) = Url::parse(&url) {
+                        popup_events(PageEvent::NewWindow { label: popup_label.clone(), url });
+                    }
+                    wry::NewWindowResponse::Deny
+                })
                 .with_profile_name(profile)
                 .build_as_child(&window)
                 .map_err(|e| e.to_string())?;
@@ -171,11 +215,17 @@ mod engine {
         let (label, js) = (label.to_string(), js.to_string());
         later(app, move || with_page(&label, |w| drop(w.evaluate_script(&js))));
     }
+
+    pub fn focus(app: &AppHandle, label: &str) {
+        let label = label.to_string();
+        later(app, move || with_page(&label, |w| drop(w.focus())));
+    }
 }
 
 #[cfg(not(windows))]
 mod engine {
-    use super::PageSpec;
+    use super::{PageEvent, PageSpec};
+    use tauri::webview::{NewWindowResponse, PageLoadEvent};
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -193,10 +243,25 @@ mod engine {
     pub fn create(app: &AppHandle, spec: &PageSpec, on_navigation: impl Fn(&Url) -> bool + Send + 'static) -> Result<(), String> {
         let window = app.get_window("main").ok_or("no main window")?;
         std::fs::create_dir_all(&spec.data_dir).map_err(|e| e.to_string())?;
+        let (title_events, load_events, popup_events) = (spec.events.clone(), spec.events.clone(), spec.events.clone());
         let builder = WebviewBuilder::new(&spec.label, WebviewUrl::External(spec.url.clone()))
             .data_directory(spec.data_dir.clone())
             .initialization_script(spec.init_script.clone())
-            .on_navigation(on_navigation);
+            .on_navigation(on_navigation)
+            .on_document_title_changed(move |webview, title| {
+                let url = webview.url().ok().map(|u| u.to_string());
+                title_events(PageEvent::Changed { label: webview.label().to_string(), url, title: Some(title) });
+            })
+            .on_page_load(move |webview, payload| {
+                if matches!(payload.event(), PageLoadEvent::Finished) {
+                    load_events(PageEvent::Changed { label: webview.label().to_string(), url: Some(payload.url().to_string()), title: None });
+                }
+            });
+        let popup_label = spec.label.clone();
+        let builder = builder.on_new_window(move |url, _features| {
+            popup_events(PageEvent::NewWindow { label: popup_label.clone(), url });
+            NewWindowResponse::Deny
+        });
         let webview = window
             .add_child(builder, LogicalPosition::new(0.0, 0.0), LogicalSize::new(10.0, 10.0))
             .map_err(|e| e.to_string())?;
@@ -268,6 +333,12 @@ mod engine {
     pub fn eval(app: &AppHandle, label: &str, js: &str) {
         if let Some(w) = app.get_webview(label) {
             let _ = w.eval(js);
+        }
+    }
+
+    pub fn focus(app: &AppHandle, label: &str) {
+        if let Some(w) = app.get_webview(label) {
+            let _ = w.set_focus();
         }
     }
 }

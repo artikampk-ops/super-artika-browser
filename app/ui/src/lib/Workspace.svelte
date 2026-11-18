@@ -13,7 +13,9 @@
 
   type View = 'home' | 'people' | 'profiles';
   let view = $state<View>('home');
-  let pages = $state<PagesView>({ active: null, live: [] });
+  let pages = $state<PagesView>({ active: null, tabs: [] });
+  let address: HTMLInputElement | undefined = $state();
+  let typed = $state<string | null>(null);
   let content: HTMLElement | undefined = $state();
   let error = $state<string | null>(null);
   let opening = $state<string | null>(null);
@@ -28,23 +30,72 @@
     ...session.workspace.profiles.map(p => ({ kind: 'x' as PageKind, id: p.id, name: p.name })),
     ...discord.map(d => ({ kind: 'discord' as PageKind, id: d.id, name: d.name })),
   ]);
+  const activeTab = $derived(pages.tabs.find(t => t.id === pages.active) ?? null);
+  const activeKey = $derived(activeTab?.key ?? null);
+  /** Profiles with at least one tab, and those with a loaded tab. */
+  const openKeys = $derived([...new Set(pages.tabs.map(t => t.key))]);
+  const liveKeys = $derived([...new Set(pages.tabs.filter(t => t.live).map(t => t.key))]);
+  const strip = $derived(activeTab ? pages.tabs.filter(t => t.key === activeTab.key) : []);
   const teamPages = $derived(
-    pages.live
-      .filter(p => p.owner !== me.id)
-      .map(p => {
-        const o = others[p.owner];
-        const name = p.kind === 'x' ? o?.workspace.profiles.find(x => x.id === p.id)?.name : (o?.workspace.discord_accounts.find(a => a.id === p.id)?.name ?? 'Discord');
-        return { ...p, name: name ?? 'Profile', ownerName: o?.name ?? `User ${p.owner}` };
-      }),
+    [...new Map(pages.tabs.filter(t => t.owner !== me.id).map(t => [t.key, t])).values()].map(t => {
+      const o = others[t.owner];
+      const name = t.kind === 'x' ? o?.workspace.profiles.find(x => x.id === t.profile)?.name : (o?.workspace.discord_accounts.find(a => a.id === t.profile)?.name ?? 'Discord');
+      return { ...t, name: name ?? 'Profile', ownerName: o?.name ?? `User ${t.owner}` };
+    }),
   );
   const active = $derived.by(() => {
-    if (!pages.active) return null;
-    const own = entries.find(e => pageKey(me.id, e.kind, e.id) === pages.active);
+    if (!activeTab) return null;
+    const own = entries.find(e => pageKey(me.id, e.kind, e.id) === activeTab.key);
     if (own) return { ...own, ownerName: null as string | null };
-    const team = teamPages.find(t => t.key === pages.active);
-    return team ? { kind: team.kind, id: team.id, name: team.name, ownerName: team.ownerName } : null;
+    const team = teamPages.find(t => t.key === activeTab.key);
+    return team ? { kind: team.kind, id: team.profile, name: team.name, ownerName: team.ownerName } : null;
   });
-  const liveKeys = $derived(pages.live.map(p => p.key));
+  const addressText = $derived(typed ?? activeTab?.url ?? '');
+
+  function tabLabel(t: { title: string; url: string }) {
+    const title = t.title.replace(/\s*[/|]\s*(X|Discord)$/i, '').trim();
+    if (title) return title;
+    try {
+      return new URL(t.url).host;
+    } catch {
+      return 'New tab';
+    }
+  }
+
+  async function run(action: () => Promise<void>) {
+    error = null;
+    try {
+      await action();
+    } catch (e) {
+      error = errorText(e);
+    }
+  }
+
+  async function go(e: SubmitEvent) {
+    e.preventDefault();
+    const text = typed;
+    if (!text) return;
+    await run(async () => {
+      if (activeTab) await api.navigate(text);
+      typed = null;
+      address?.blur();
+    });
+  }
+
+  function focusAddress() {
+    if (!activeTab || !address) return;
+    address.focus();
+    address.select();
+  }
+
+  function shortcut(name: string) {
+    if (name === 'home') void show('home');
+    else if (name === 'address') focusAddress();
+    else if (name.startsWith('profile-')) {
+      const entry = entries[Number(name.slice(8)) - 1];
+      if (entry) void open(entry.kind, entry.id);
+    }
+  }
   const name = $derived(displayName(me));
 
   function reportBounds() {
@@ -84,20 +135,24 @@
     if (content) observer.observe(content);
     window.addEventListener('resize', reportBounds);
     reportBounds();
-    const unlisten = [events.pages(v => (pages = v))];
-    // Ctrl+1..9 opens the Nth profile, Ctrl+H goes Home (while the shell has focus).
+    const unlisten = [events.pages(v => (pages = v)), events.shortcut(shortcut)];
+    // The same shortcuts as inside the pages (inject.js), while the shell has the keyboard.
     const onKey = (e: KeyboardEvent) => {
-      if (!e.ctrlKey) return;
-      if (/^[1-9]$/.test(e.key)) {
-        const entry = entries[Number(e.key) - 1];
-        if (entry) {
-          e.preventDefault();
-          void open(entry.kind, entry.id);
-        }
-      } else if (e.key.toLowerCase() === 'h') {
+      const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+      if (k === 'F5' && !e.ctrlKey) {
         e.preventDefault();
-        void show('home');
+        if (activeTab) void api.pageAction('reload');
+        return;
       }
+      if (!e.ctrlKey || e.altKey) return;
+      if (/^[1-9]$/.test(k)) shortcut(`profile-${k}`);
+      else if (k === 'h') shortcut('home');
+      else if (k === 'l') focusAddress();
+      else if (k === 't' && activeTab) void run(() => api.newTab());
+      else if (k === 'w' && activeTab) void run(() => api.closeTab(activeTab.id));
+      else if (k === 'Tab' && activeTab) void run(() => api.cycleTab(!e.shiftKey));
+      else return;
+      e.preventDefault();
     };
     window.addEventListener('keydown', onKey);
     return () => {
@@ -121,7 +176,7 @@
       <div class="group">My profiles</div>
       {#each entries as entry, i (entry.kind + entry.id)}
         {@const key = pageKey(me.id, entry.kind, entry.id)}
-        <button class="item" class:on={pages.active === key} onclick={() => open(entry.kind, entry.id)} title={i < 9 ? `Ctrl+${i + 1}` : ''}>
+        <button class="item" class:on={activeKey === key} onclick={() => open(entry.kind, entry.id)} title={i < 9 ? `Ctrl+${i + 1}` : ''}>
           <span class="dot {entry.kind}"><Icon name={entry.kind === 'x' ? 'x' : 'discord'} size={12} /></span>
           <span class="label">{entry.name}</span>
           {#if opening === key}<span class="muted small">…</span>{:else if liveKeys.includes(key)}<span class="live" title="Loaded"></span>{/if}
@@ -130,10 +185,10 @@
       {#if teamPages.length}
         <div class="group">Team pages</div>
         {#each teamPages as t (t.key)}
-          <button class="item two" class:on={pages.active === t.key} onclick={() => open(t.kind, t.id, t.owner)}>
+          <button class="item two" class:on={activeKey === t.key} onclick={() => open(t.kind, t.profile, t.owner)}>
             <span class="dot {t.kind}"><Icon name={t.kind === 'x' ? 'x' : 'discord'} size={12} /></span>
             <span class="label"><span>{t.name}</span><span class="muted small">{t.ownerName}</span></span>
-            <span class="live" title="Loaded"></span>
+            {#if liveKeys.includes(t.key)}<span class="live" title="Loaded"></span>{/if}
           </button>
         {/each}
       {/if}
@@ -149,29 +204,41 @@
   </nav>
 
   <section class="main">
+    <div class="strip">
+      {#if active}
+        <span class="who-tab"><span class="dot {active.kind}"><Icon name={active.kind === 'x' ? 'x' : 'discord'} size={11} /></span>{active.name}{#if active.ownerName}<span class="chip accent">{active.ownerName}</span>{/if}</span>
+        <div class="tabs" role="tablist">
+          {#each strip as t (t.id)}
+            <div class="tab" class:on={t.id === pages.active} class:asleep={!t.live} role="tab" aria-selected={t.id === pages.active} title={t.url}>
+              <button class="tab-main" onclick={() => run(() => api.showTab(t.id))}>{tabLabel(t)}</button>
+              <button class="tab-x" onclick={() => run(() => api.closeTab(t.id))} aria-label="Close tab" title="Close tab (Ctrl+W)"><Icon name="close" size={12} /></button>
+            </div>
+          {/each}
+          <button class="icon-btn new" onclick={() => run(() => api.newTab())} aria-label="New tab" title="New tab (Ctrl+T)"><Icon name="plus" size={16} /></button>
+        </div>
+      {:else}
+        <strong class="screen">{view === 'people' ? 'People' : view === 'profiles' ? 'X profiles' : 'Home'}</strong>
+      {/if}
+    </div>
     <div class="toolbar">
-      <button class="icon-btn" disabled={!pages.active} onclick={() => api.pageAction('back')} aria-label="Back"><Icon name="back" /></button>
-      <button class="icon-btn" disabled={!pages.active} onclick={() => api.pageAction('forward')} aria-label="Forward"><Icon name="forward" /></button>
-      <button class="icon-btn" disabled={!pages.active} onclick={() => api.pageAction('reload')} aria-label="Reload"><Icon name="reload" /></button>
-      <div class="title">
-        {#if active}
-          <strong>{active.name}</strong><span class="muted">{active.kind === 'x' ? 'X' : 'Discord'}</span>
-          {#if active.ownerName}<span class="chip accent">{active.ownerName}’s workspace</span>{/if}
-        {:else}
-          <strong>{view === 'people' ? 'People' : view === 'profiles' ? 'X profiles' : 'Home'}</strong>
-        {/if}
-      </div>
+      <button class="icon-btn" disabled={!activeTab} onclick={() => api.pageAction('back')} aria-label="Back"><Icon name="back" /></button>
+      <button class="icon-btn" disabled={!activeTab} onclick={() => api.pageAction('forward')} aria-label="Forward"><Icon name="forward" /></button>
+      <button class="icon-btn" disabled={!activeTab} onclick={() => api.pageAction('reload')} aria-label="Reload" title="Reload (F5)"><Icon name="reload" /></button>
+      <form class="address" onsubmit={go}>
+        <input bind:this={address} value={addressText} disabled={!activeTab} placeholder={activeTab ? '' : 'Open a profile to browse'} spellcheck="false" aria-label="Address (Ctrl+L)"
+          oninput={e => (typed = e.currentTarget.value)} onblur={() => (typed = null)} onkeydown={e => e.key === 'Escape' && (typed = null, address?.blur())} />
+      </form>
       {#if !online}<span class="chip warn">Offline · retrying</span>{/if}
       {#if error}<span class="chip warn" title={error}>{error}</span>{/if}
     </div>
     <div class="content" bind:this={content}>
       {#if !pages.active}
         {#if view === 'people' && showPeople}
-          <People {session} {liveKeys} onOpen={openForPerson} />
+          <People {session} liveKeys={openKeys} onOpen={openForPerson} />
         {:else if view === 'profiles' && showProfiles}
           <Profiles />
         {:else}
-          <Home {session} {liveKeys} onOpen={open} />
+          <Home {session} liveKeys={openKeys} onOpen={open} />
         {/if}
       {/if}
     </div>
@@ -199,9 +266,24 @@
   .who { flex: 1; display: grid; min-width: 0; padding-left: 6px; }
   .who strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .small { font-size: 11px; font-weight: 500; }
-  .main { display: grid; grid-template-rows: 48px 1fr; min-width: 0; min-height: 0; }
+  .main { display: grid; grid-template-rows: 40px 46px 1fr; min-width: 0; min-height: 0; }
+  .strip { display: flex; align-items: end; gap: 10px; padding: 0 10px 0 14px; background: var(--chrome); min-width: 0; }
+  .screen { font-family: var(--disp); align-self: center; }
+  .who-tab { flex: none; align-self: center; display: flex; align-items: center; gap: 8px; font-weight: 700; max-width: 260px; white-space: nowrap; overflow: hidden; }
+  .who-tab .dot { width: 20px; height: 20px; }
+  .tabs { flex: 1; min-width: 0; display: flex; align-items: end; gap: 2px; overflow: hidden; }
+  .tab { flex: 0 1 200px; min-width: 70px; height: 33px; display: flex; align-items: center; border-radius: 9px 9px 0 0; color: var(--muted); }
+  .tab:hover { background: var(--hover); }
+  .tab.on { background: var(--side); color: var(--text); box-shadow: 0 -1px 0 var(--line) inset; }
+  .tab.asleep .tab-main { font-style: italic; }
+  .tab-main { flex: 1; min-width: 0; height: 100%; border: 0; background: none; padding: 0 4px 0 12px; text-align: left; font-size: 13px; font-weight: 600; color: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tab-x { flex: none; width: 22px; height: 22px; margin-right: 6px; border: 0; border-radius: 6px; background: none; display: grid; place-items: center; color: var(--muted); }
+  .tab-x:hover { background: var(--line); color: var(--text); }
+  .new { flex: none; width: 30px; height: 30px; margin-bottom: 2px; }
   .toolbar { display: flex; align-items: center; gap: 4px; padding: 0 10px; border-bottom: 1px solid var(--line); background: var(--side); }
-  .title { flex: 1; display: flex; align-items: center; gap: 8px; padding-left: 8px; min-width: 0; }
-  .title strong { font-family: var(--disp); }
+  .address { flex: 1; min-width: 0; margin: 0 6px; }
+  .address input { width: 100%; height: 32px; border-radius: 999px; border: 1px solid var(--line); background: var(--chrome); padding: 0 14px; font-size: 13px; color: var(--text); }
+  .address input:focus { outline: none; border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft); background: var(--field); }
+  .address input:disabled { opacity: 0.6; }
   .content { position: relative; min-height: 0; background: var(--bg); }
 </style>

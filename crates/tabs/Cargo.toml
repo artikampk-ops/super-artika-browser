@@ -1,0 +1,8 @@
+[package]
+name = "artika-tabs"
+version = "0.1.0"
+edition = "2021"
+description = "Tabs and the live-page budget for Super ARTIKA (pure logic, no webviews)."
+
+[dependencies]
+serde = { workspace = true }

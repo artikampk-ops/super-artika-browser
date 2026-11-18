@@ -88,10 +88,10 @@ pub async fn admin_action(app: AppHandle, state: State<'_, AppState>, action: Ad
     Ok(result)
 }
 
-/// Other people whose pages are open here.
+/// Other people who have tabs here (shown or suspended).
 fn open_team_owners(state: &State<'_, AppState>) -> Vec<i64> {
     let me = state.session.lock().unwrap().current.as_ref().map(|c| c.user.id);
-    let mut owners: Vec<i64> = state.pages.lock().unwrap().live.iter().map(|l| l.owner).filter(|o| Some(*o) != me).collect();
+    let mut owners: Vec<i64> = state.pages.lock().unwrap().tabs.all().iter().map(|t| t.owner).filter(|o| Some(*o) != me).collect();
     owners.sort_unstable();
     owners.dedup();
     owners

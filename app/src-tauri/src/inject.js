@@ -4,6 +4,7 @@
  *    super_admin is exempt. Navigation is guarded natively as well.
  *  - Notification hook and unread-count scan (inbox comes in M3)
  *  - "page is always visible" override, as in 1.3.14 site-guard.js
+ *  - ARTIKA keyboard shortcuts while the page has focus (Ctrl+T/W/Tab/L/H/1-9, F5)
  * "__ARTIKA_ROLE__" below is replaced with the signed-in role (a JSON string) by the app.
  */
 (() => {
@@ -118,6 +119,26 @@
     const count = match ? Number(match[1]) : 0;
     if (count !== lastCount) { lastCount = count; push('badge', { count, title: document.title.slice(0, 80) }); }
   }, 4000);
+
+  // ---- ARTIKA shortcuts while a page has the keyboard ----
+  // The page can't call the app, so a shortcut is sent as a pop-up request to
+  // https://artika.invalid/key/<name>; the app intercepts it and never opens it.
+  const nativeOpen = window.open;
+  const shortcut = name => { try { nativeOpen.call(window, 'https://artika.invalid/key/' + name, '_blank'); } catch { /* ignore */ } };
+  window.addEventListener('keydown', e => {
+    const k = e.key && e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    let name = null;
+    if (k === 'F5' && !e.ctrlKey && !e.altKey) { e.preventDefault(); location.reload(); return; }
+    if (e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (k === 't') name = 'new-tab';
+      else if (k === 'w') name = 'close-tab';
+      else if (k === 'Tab') name = e.shiftKey ? 'prev-tab' : 'next-tab';
+      else if (k === 'l') name = 'address';
+      else if (k === 'h') name = 'home';
+      else if (/^[1-9]$/.test(k)) name = 'profile-' + k;
+    }
+    if (name) { e.preventDefault(); e.stopImmediatePropagation(); shortcut(name); }
+  }, true);
 
   window.addEventListener('error', e => push('page-error', { message: String(e.message).slice(0, 200) }));
 })();

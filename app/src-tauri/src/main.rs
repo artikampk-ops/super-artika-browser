@@ -1,7 +1,8 @@
 //! Super ARTIKA Browser.
 //!
 //! The shell UI (ui/, Svelte) fills the window. X and Discord pages are native webviews
-//! placed over the shell's content area (see pages.rs). The server is the existing ARTIKA
+//! placed over the shell's content area (see pages.rs). Each profile can have several
+//! tabs; only a few tabs are live at once (crates/tabs). The server is the existing ARTIKA
 //! control plane, unchanged.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -11,21 +12,26 @@ mod pages;
 mod team;
 
 use artika_api::{Client, User, Workspace};
-use std::collections::HashMap;
 use artika_store::Vault;
+use artika_tabs::{Changes, Tab, Tabs};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::webview::WebviewBuilder;
 use tauri::window::WindowBuilder;
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent};
 use url::Url;
 
 const INJECT: &str = include_str!("inject.js");
-/// How many X/Discord pages stay loaded; older ones are suspended (they stay signed in).
+/// How many tabs stay loaded; older ones are suspended (they stay signed in).
 const LIVE_PAGE_BUDGET: usize = 3;
 const MAINTENANCE_CHECK: Duration = Duration::from_secs(15);
+/// Address and title changes are saved at most this often.
+const TAB_SAVE_INTERVAL: Duration = Duration::from_secs(3);
+/// Restored tabs are capped so a long-lived list can't grow without bound.
+const MAX_SAVED_TABS: usize = 60;
 
 pub fn data_dir(app: &AppHandle) -> PathBuf {
     app.path().app_local_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("super-artika"))
@@ -37,23 +43,16 @@ struct SessionView {
     workspace: Workspace,
 }
 
-#[derive(Clone, Serialize)]
-struct LivePage {
-    key: String,
-    kind: String,
-    id: i64,
-    /// Whose workspace the page belongs to (the signed-in user, or someone they manage).
-    owner: i64,
-    #[serde(skip)]
-    label: String,
+struct Pages {
+    tabs: Tabs,
+    bounds: Option<(f64, f64, f64, f64)>,
+    last_save: Option<Instant>,
 }
 
-#[derive(Default)]
-struct Pages {
-    live: Vec<LivePage>,
-    active: Option<String>,
-    bounds: Option<(f64, f64, f64, f64)>,
-    counter: u64,
+impl Default for Pages {
+    fn default() -> Self {
+        Self { tabs: Tabs::new(LIVE_PAGE_BUDGET), bounds: None, last_save: None }
+    }
 }
 
 #[derive(Default)]
@@ -73,9 +72,21 @@ struct AppState {
 }
 
 #[derive(Clone, Serialize)]
+struct TabView {
+    id: u64,
+    key: String,
+    kind: String,
+    profile: i64,
+    owner: i64,
+    url: String,
+    title: String,
+    live: bool,
+}
+
+#[derive(Clone, Serialize)]
 struct PagesView {
-    active: Option<String>,
-    live: Vec<LivePage>,
+    active: Option<u64>,
+    tabs: Vec<TabView>,
 }
 
 #[derive(Serialize)]
@@ -90,11 +101,34 @@ struct StartupView {
     offline: bool,
 }
 
+fn profile_key(kind: &str, owner: i64, id: i64) -> String {
+    match kind {
+        "x" => format!("x-u{owner}-p{id}"),
+        _ => format!("d-u{owner}-a{id}"),
+    }
+}
+
+fn home_url(kind: &str) -> &'static str {
+    if kind == "x" {
+        "https://x.com/home"
+    } else {
+        "https://discord.com/channels/@me"
+    }
+}
+
 fn emit_pages(app: &AppHandle) {
     let state = app.state::<AppState>();
     let view = {
         let p = state.pages.lock().unwrap();
-        PagesView { active: p.active.clone(), live: p.live.clone() }
+        PagesView {
+            active: p.tabs.active_id(),
+            tabs: p
+                .tabs
+                .all()
+                .iter()
+                .map(|t| TabView { id: t.id, key: t.key.clone(), kind: t.kind.clone(), profile: t.profile, owner: t.owner, url: t.url.clone(), title: t.title.clone(), live: t.live() })
+                .collect(),
+        }
     };
     let _ = app.emit("pages", view);
 }
@@ -103,8 +137,7 @@ fn apply_layout(app: &AppHandle) {
     let state = app.state::<AppState>();
     let (active_label, bounds) = {
         let p = state.pages.lock().unwrap();
-        let label = p.active.as_ref().and_then(|k| p.live.iter().find(|l| &l.key == k)).map(|l| l.label.clone());
-        (label, p.bounds)
+        (p.tabs.active().and_then(|t| t.label.clone()), p.bounds)
     };
     match bounds {
         Some(b) if b.2 > 1.0 && b.3 > 1.0 => pages::layout(app, active_label.as_deref(), b),
@@ -112,55 +145,215 @@ fn apply_layout(app: &AppHandle) {
     }
 }
 
-fn close_all_pages(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let all: Vec<LivePage> = {
-        let mut p = state.pages.lock().unwrap();
-        p.active = None;
-        p.live.drain(..).collect()
-    };
-    for page in all {
-        pages::close(app, &page.label);
+/// Carries out what the tab list decided: close webviews, create webviews, then lay out,
+/// tell the UI and save. Must not run on the main thread (creating a page waits for it).
+fn apply(app: &AppHandle, changes: Changes) -> Result<(), String> {
+    for label in &changes.close {
+        pages::close(app, label);
     }
+    let mut error = None;
+    for (id, label, url) in changes.create {
+        if let Err(e) = create_page(app, id, &label, &url) {
+            let state = app.state::<AppState>();
+            let more = state.pages.lock().unwrap().tabs.suspend(id);
+            for label in more.close {
+                pages::close(app, &label);
+            }
+            error = Some(format!("Could not open the page: {e}"));
+        }
+    }
+    apply_layout(app);
+    emit_pages(app);
+    save_tabs(app, true);
+    error.map_or(Ok(()), Err)
+}
+
+fn create_page(app: &AppHandle, tab_id: u64, label: &str, url: &str) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let tab = state.pages.lock().unwrap().tabs.get(tab_id).cloned().ok_or("tab closed")?;
+    let role = state.session.lock().unwrap().current.as_ref().map(|c| c.user.role.clone()).ok_or("Not signed in")?;
+    let url = Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https")).unwrap_or_else(|| Url::parse(home_url(&tab.kind)).unwrap());
+    let nav_app = app.clone();
+    let nav_label = label.to_string();
+    let nav_role = role.clone();
+    let spec = pages::PageSpec {
+        key: tab.key.clone(),
+        label: label.to_string(),
+        url,
+        data_dir: data_dir(app).join("profiles").join(&tab.key),
+        init_script: INJECT.replacen("\"__ARTIKA_ROLE__\";", &format!("{};", serde_json::to_string(&role).unwrap()), 1),
+        events: page_events(app.clone()),
+    };
+    pages::create(app, spec, move |url| {
+        if artika_policy::is_restricted_url(url, &nav_role) {
+            let fallback = Url::parse(artika_policy::fallback_for(url)).unwrap();
+            let (app, label) = (nav_app.clone(), nav_label.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                pages::navigate(&app, &label, &fallback);
+            });
+            let _ = nav_app.emit("blocked", url.to_string());
+            return false;
+        }
+        true
+    })
+}
+
+/// Address/title reports and pop-up requests from the pages.
+fn page_events(app: AppHandle) -> pages::Events {
+    Arc::new(move |event| match event {
+        pages::PageEvent::Changed { label, url, title } => {
+            let changed = app.state::<AppState>().pages.lock().unwrap().tabs.update(&label, url.as_deref(), title.as_deref());
+            if changed {
+                emit_pages(&app);
+                save_tabs(&app, false);
+            }
+        }
+        pages::PageEvent::NewWindow { label, url } => {
+            let app = app.clone();
+            // Off the main thread: opening a tab waits for the main thread.
+            std::thread::spawn(move || {
+                if url.host_str() == Some("artika.invalid") {
+                    if let Some(name) = url.path().strip_prefix("/key/") {
+                        page_shortcut(&app, name);
+                    }
+                    return;
+                }
+                if !matches!(url.scheme(), "http" | "https") {
+                    return;
+                }
+                let state = app.state::<AppState>();
+                let changes = {
+                    let mut p = state.pages.lock().unwrap();
+                    let Some(source) = p.tabs.by_label(&label).cloned() else { return };
+                    p.tabs.open(&source.key, &source.kind, source.profile, source.owner, url.as_str()).1
+                };
+                let _ = apply(&app, changes);
+            });
+        }
+    })
+}
+
+/// A shortcut pressed while a page had the keyboard (see inject.js).
+fn page_shortcut(app: &AppHandle, name: &str) {
+    match name {
+        "new-tab" => drop(new_tab_in_active(app, None)),
+        "close-tab" => {
+            let active = app.state::<AppState>().pages.lock().unwrap().tabs.active_id();
+            if let Some(id) = active {
+                let changes = app.state::<AppState>().pages.lock().unwrap().tabs.close(id);
+                let _ = apply(app, changes);
+            }
+        }
+        "next-tab" | "prev-tab" => {
+            let state = app.state::<AppState>();
+            let changes = {
+                let mut p = state.pages.lock().unwrap();
+                match p.tabs.cycle(name == "next-tab") {
+                    Some(id) => p.tabs.show(id),
+                    None => return,
+                }
+            };
+            let _ = apply(app, changes);
+        }
+        // The shell knows the sidebar order and owns the address bar.
+        "home" | "address" => {
+            if let Some(shell) = app.get_webview("shell") {
+                let _ = shell.set_focus();
+            }
+            let _ = app.emit("shortcut", name);
+        }
+        other if other.starts_with("profile-") => {
+            let _ = app.emit("shortcut", other);
+        }
+        _ => {}
+    }
+}
+
+fn new_tab_in_active(app: &AppHandle, url: Option<&str>) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let changes = {
+        let mut p = state.pages.lock().unwrap();
+        let active = p.tabs.active().cloned().ok_or("Open a profile first")?;
+        let url = url.unwrap_or(home_url(&active.kind));
+        p.tabs.open(&active.key, &active.kind, active.profile, active.owner, url).1
+    };
+    apply(app, changes)
+}
+
+// ---------------- saved tabs ----------------
+
+fn tabs_record(user_id: i64) -> String {
+    format!("tabs-u{user_id}")
+}
+
+/// Saves the signed-in user's own tabs (not team members' pages) so they come back,
+/// suspended, at the next sign-in. Unforced saves are throttled.
+fn save_tabs(app: &AppHandle, force: bool) {
+    let state = app.state::<AppState>();
+    let Some(user_id) = state.session.lock().unwrap().current.as_ref().map(|c| c.user.id) else { return };
+    let tabs: Vec<Tab> = {
+        let mut p = state.pages.lock().unwrap();
+        if !force && p.last_save.is_some_and(|t| t.elapsed() < TAB_SAVE_INTERVAL) {
+            return;
+        }
+        p.last_save = Some(Instant::now());
+        p.tabs.all().iter().filter(|t| t.owner == user_id).take(MAX_SAVED_TABS).cloned().collect()
+    };
+    let _ = state.vault.put(&tabs_record(user_id), &tabs);
+}
+
+/// Brings back the user's saved tabs, suspended, for profiles still assigned to them.
+fn restore_tabs(app: &AppHandle, view: &SessionView) {
+    let state = app.state::<AppState>();
+    let saved: Vec<Tab> = state.vault.get(&tabs_record(view.user.id)).ok().flatten().unwrap_or_default();
+    let mut p = state.pages.lock().unwrap();
+    if !p.tabs.all().is_empty() {
+        return;
+    }
+    for tab in saved.into_iter().take(MAX_SAVED_TABS) {
+        let assigned = match tab.kind.as_str() {
+            "x" => view.workspace.profiles.iter().any(|x| x.id == tab.profile),
+            "discord" => tab.profile == 0 || view.workspace.discord_accounts.iter().any(|a| a.id == tab.profile),
+            _ => false,
+        };
+        let url_ok = Url::parse(&tab.url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+        if assigned && url_ok {
+            let key = profile_key(&tab.kind, view.user.id, tab.profile);
+            p.tabs.add(&key, &tab.kind, tab.profile, view.user.id, &tab.url, &tab.title);
+        }
+    }
+    drop(p);
     emit_pages(app);
 }
 
-/// Closes the pages of `workspace`'s owner whose profile or Discord account is no longer
+// ---------------- workspace changes and sign-out ----------------
+
+/// Closes the tabs of `workspace`'s owner whose profile or Discord account is no longer
 /// assigned to them (the Discord default, id 0, always stays).
 fn prune_pages(app: &AppHandle, workspace: &Workspace) {
-    close_pages_where(app, |l| {
-        l.owner == workspace.user_id
-            && match l.kind.as_str() {
-                "x" => !workspace.profiles.iter().any(|x| x.id == l.id),
-                _ => l.id != 0 && !workspace.discord_accounts.iter().any(|a| a.id == l.id),
+    close_pages_where(app, |t| {
+        t.owner == workspace.user_id
+            && match t.kind.as_str() {
+                "x" => !workspace.profiles.iter().any(|x| x.id == t.profile),
+                _ => t.profile != 0 && !workspace.discord_accounts.iter().any(|a| a.id == t.profile),
             }
     });
 }
 
-/// Closes every page of one owner (a deleted user).
+/// Closes every tab of one owner (a deleted user).
 fn close_owner_pages(app: &AppHandle, owner: i64) {
-    close_pages_where(app, |l| l.owner == owner);
+    close_pages_where(app, |t| t.owner == owner);
 }
 
-fn close_pages_where(app: &AppHandle, close: impl Fn(&LivePage) -> bool) {
+fn close_pages_where(app: &AppHandle, close: impl Fn(&Tab) -> bool) {
     let state = app.state::<AppState>();
-    let gone: Vec<LivePage> = {
-        let mut p = state.pages.lock().unwrap();
-        let (gone, kept): (Vec<_>, Vec<_>) = p.live.drain(..).partition(|l| close(l));
-        p.live = kept;
-        if p.active.as_ref().is_some_and(|k| gone.iter().any(|g| &g.key == k)) {
-            p.active = None;
-        }
-        gone
-    };
-    if gone.is_empty() {
+    let changes = state.pages.lock().unwrap().tabs.close_where(close);
+    if changes.close.is_empty() && changes.create.is_empty() {
+        emit_pages(app);
         return;
     }
-    for page in gone {
-        pages::close(app, &page.label);
-    }
-    apply_layout(app);
-    emit_pages(app);
+    let _ = apply(app, changes);
 }
 
 /// The signed-in user's own workspace changed (an admin action, or the 15-s check).
@@ -180,16 +373,32 @@ fn workspace_changed(app: &AppHandle, workspace: Workspace) {
 }
 
 fn sign_out_locally(app: &AppHandle, reason: Option<&str>) {
-    close_all_pages(app);
+    save_tabs(app, true);
+    let state = app.state::<AppState>();
+    let changes = {
+        let mut p = state.pages.lock().unwrap();
+        let changes = p.tabs.close_where(|_| true);
+        p.last_save = None;
+        changes
+    };
     {
-        let state = app.state::<AppState>();
         let mut s = state.session.lock().unwrap();
         s.current = None;
         s.viewed.clear();
     }
+    for label in changes.close {
+        pages::close(app, &label);
+    }
+    apply_layout(app);
+    emit_pages(app);
     if let Some(reason) = reason {
         let _ = app.emit("forced-logout", reason.to_string());
     }
+}
+
+fn signed_in(app: &AppHandle, view: &SessionView) {
+    app.state::<AppState>().session.lock().unwrap().current = Some(view.clone());
+    restore_tabs(app, view);
 }
 
 // ---------------- commands ----------------
@@ -211,19 +420,23 @@ async fn startup(app: AppHandle, state: State<'_, AppState>) -> Result<StartupVi
         auth::Restore::Offline => (None, true),
         auth::Restore::None => (None, false),
     };
-    state.session.lock().unwrap().current = session.clone();
+    drop(api);
+    if let Some(view) = &session {
+        signed_in(&app, view);
+    }
     Ok(StartupView { version, server, device_id: Some(device.id), device_error: None, session, offline })
 }
 
 #[tauri::command]
-async fn login(state: State<'_, AppState>, username: String, password: String) -> Result<SessionView, String> {
+async fn login(app: AppHandle, state: State<'_, AppState>, username: String, password: String) -> Result<SessionView, String> {
     let device = state.session.lock().unwrap().device.clone().ok_or("This PC is not registered yet. Check the internet connection and restart the app.")?;
     let mut api = state.api.lock().await;
     let (user, workspace) = auth::login(&mut api, &state.vault, &device, &username, &password)
         .await
         .map_err(|e| auth::describe(&e, Some(&device.id)))?;
+    drop(api);
     let view = SessionView { user, workspace };
-    state.session.lock().unwrap().current = Some(view.clone());
+    signed_in(&app, &view);
     Ok(view)
 }
 
@@ -242,20 +455,21 @@ fn set_page_bounds(app: AppHandle, state: State<'_, AppState>, x: f64, y: f64, w
     apply_layout(&app);
 }
 
-/// Hides every page (Home or a full-screen dialog in the shell).
+/// Hides every page (Home or another shell screen); tabs stay as they are.
 #[tauri::command]
 fn show_home(app: AppHandle, state: State<'_, AppState>) {
-    state.pages.lock().unwrap().active = None;
+    state.pages.lock().unwrap().tabs.hide();
     apply_layout(&app);
     emit_pages(&app);
 }
 
-/// Opens an X profile (`kind` "x") or a Discord account (`kind` "discord", id 0 = default)
+/// Shows an X profile (`kind` "x") or a Discord account (`kind` "discord", id 0 = default)
 /// of the signed-in user, or of `owner` when an admin or manager opened that person's
-/// workspace. Each owner's profiles keep their own sign-in, as in 1.3.14.
+/// workspace: its last used tab, or a new tab at its home page. Each owner's profiles keep
+/// their own sign-in, as in 1.3.14.
 #[tauri::command]
 async fn open_profile(app: AppHandle, state: State<'_, AppState>, kind: String, id: i64, owner: Option<i64>) -> Result<(), String> {
-    let (user, owner, allowed) = {
+    let (owner, allowed) = {
         let s = state.session.lock().unwrap();
         let view = s.current.as_ref().ok_or("Not signed in")?;
         let owner = owner.unwrap_or(view.user.id);
@@ -265,82 +479,72 @@ async fn open_profile(app: AppHandle, state: State<'_, AppState>, kind: String, 
             "discord" => id == 0 || w.discord_accounts.iter().any(|a| a.id == id),
             _ => false,
         });
-        (view.user.clone(), owner, allowed)
+        (owner, allowed)
     };
     if !allowed {
         return Err("This profile is not assigned to this workspace".into());
     }
-    let key = match kind.as_str() {
-        "x" => format!("x-u{owner}-p{id}"),
-        _ => format!("d-u{owner}-a{id}"),
-    };
-    let (evict, create) = {
+    let key = profile_key(&kind, owner, id);
+    let changes = state.pages.lock().unwrap().tabs.open_profile(&key, &kind, id, owner, home_url(&kind)).1;
+    apply(&app, changes)
+}
+
+#[tauri::command]
+async fn show_tab(app: AppHandle, state: State<'_, AppState>, id: u64) -> Result<(), String> {
+    let changes = state.pages.lock().unwrap().tabs.show(id);
+    apply(&app, changes)
+}
+
+#[tauri::command]
+async fn close_tab(app: AppHandle, state: State<'_, AppState>, id: u64) -> Result<(), String> {
+    let changes = state.pages.lock().unwrap().tabs.close(id);
+    apply(&app, changes)
+}
+
+/// A new tab in the shown tab's profile, at `url` or the profile's home page.
+#[tauri::command]
+async fn new_tab(app: AppHandle, url: Option<String>) -> Result<(), String> {
+    let url = url.map(|u| address_to_url(&u)).transpose()?;
+    new_tab_in_active(&app, url.as_ref().map(|u| u.as_str()))
+}
+
+/// Ctrl+Tab / Ctrl+Shift+Tab within the shown tab's profile.
+#[tauri::command]
+async fn cycle_tab(app: AppHandle, state: State<'_, AppState>, forward: bool) -> Result<(), String> {
+    let changes = {
         let mut p = state.pages.lock().unwrap();
-        p.active = Some(key.clone());
-        if let Some(pos) = p.live.iter().position(|l| l.key == key) {
-            let page = p.live.remove(pos);
-            p.live.push(page);
-            (Vec::new(), None)
-        } else {
-            let mut evict = Vec::new();
-            while p.live.len() >= LIVE_PAGE_BUDGET {
-                evict.push(p.live.remove(0));
-            }
-            p.counter += 1;
-            let page = LivePage { key: key.clone(), kind: kind.clone(), id, owner, label: format!("page-{}", p.counter) };
-            p.live.push(page.clone());
-            (evict, Some(page))
+        match p.tabs.cycle(forward) {
+            Some(id) => p.tabs.show(id),
+            None => return Ok(()),
         }
     };
-    for page in evict {
-        pages::close(&app, &page.label);
-    }
-    if let Some(page) = create {
-        let home = if kind == "x" { "https://x.com/home" } else { "https://discord.com/channels/@me" };
-        let role = user.role.clone();
-        let nav_app = app.clone();
-        let nav_label = page.label.clone();
-        let spec = pages::PageSpec {
-            key: key.clone(),
-            label: page.label.clone(),
-            url: Url::parse(home).unwrap(),
-            data_dir: data_dir(&app).join("profiles").join(&key),
-            init_script: INJECT.replacen("\"__ARTIKA_ROLE__\";", &format!("{};", serde_json::to_string(&role).unwrap()), 1),
-        };
-        let created = pages::create(&app, spec, move |url| {
-            if artika_policy::is_restricted_url(url, &role) {
-                let fallback = Url::parse(artika_policy::fallback_for(url)).unwrap();
-                let (app, label) = (nav_app.clone(), nav_label.clone());
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(50));
-                    pages::navigate(&app, &label, &fallback);
-                });
-                let _ = nav_app.emit("blocked", url.to_string());
-                return false;
-            }
-            true
-        });
-        if let Err(e) = created {
-            let mut p = state.pages.lock().unwrap();
-            p.live.retain(|l| l.key != key);
-            p.active = None;
-            drop(p);
-            emit_pages(&app);
-            return Err(format!("Could not open the page: {e}"));
-        }
-    }
-    apply_layout(&app);
-    emit_pages(&app);
+    apply(&app, changes)
+}
+
+/// What was typed in the address bar: a web address (https added when missing).
+fn address_to_url(text: &str) -> Result<Url, String> {
+    let text = text.trim();
+    let candidate = if text.contains("://") { text.to_string() } else { format!("https://{text}") };
+    Url::parse(&candidate)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| h.contains('.')))
+        .ok_or_else(|| "Type a web address, like x.com/home".to_string())
+}
+
+/// Loads an address in the shown tab. The account guard still applies.
+#[tauri::command]
+fn navigate(app: AppHandle, state: State<'_, AppState>, address: String) -> Result<(), String> {
+    let url = address_to_url(&address)?;
+    let label = state.pages.lock().unwrap().tabs.active().and_then(|t| t.label.clone()).ok_or("No page is open")?;
+    pages::navigate(&app, &label, &url);
+    pages::focus(&app, &label);
     Ok(())
 }
 
-/// back / forward / reload for the active page.
+/// back / forward / reload for the shown tab.
 #[tauri::command]
 fn page_action(app: AppHandle, state: State<'_, AppState>, action: String) -> Result<(), String> {
-    let label = {
-        let p = state.pages.lock().unwrap();
-        p.active.as_ref().and_then(|k| p.live.iter().find(|l| &l.key == k)).map(|l| l.label.clone()).ok_or("No page is open")?
-    };
+    let label = state.pages.lock().unwrap().tabs.active().and_then(|t| t.label.clone()).ok_or("No page is open")?;
     let js = match action.as_str() {
         "back" => "history.back()",
         "forward" => "history.forward()",
@@ -411,6 +615,7 @@ fn main() {
                         }
                     }
                 }
+                WindowEvent::CloseRequested { .. } => save_tabs(&handle, true),
                 _ => {}
             });
             start_maintenance_check(app.handle().clone());
@@ -423,6 +628,11 @@ fn main() {
             set_page_bounds,
             show_home,
             open_profile,
+            show_tab,
+            close_tab,
+            new_tab,
+            cycle_tab,
+            navigate,
             page_action,
             team::team_users,
             team::admin_data,

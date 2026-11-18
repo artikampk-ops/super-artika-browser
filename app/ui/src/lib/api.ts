@@ -49,12 +49,19 @@ export interface StartupView {
 
 export type PageKind = 'x' | 'discord';
 
-export interface LivePage {
+/** A tab: one page of one profile. Only a few tabs are live; the rest reload when shown. */
+export interface TabView {
+  id: number;
+  /** The profile's storage key, e.g. x-u3-p12. */
   key: string;
   kind: PageKind;
-  id: number;
-  /** Whose workspace the page belongs to. */
+  /** X profile id or Discord account id. */
+  profile: number;
+  /** Whose workspace the profile belongs to. */
   owner: number;
+  url: string;
+  title: string;
+  live: boolean;
 }
 
 /** A person the signed-in user can see (everyone for admins, else their own team). */
@@ -103,8 +110,9 @@ export interface ActionResult {
 }
 
 export interface PagesView {
-  active: string | null;
-  live: LivePage[];
+  /** The shown tab, or null for Home and the other shell screens. */
+  active: number | null;
+  tabs: TabView[];
 }
 
 export const pageKey = (userId: number, kind: PageKind, id: number) => (kind === 'x' ? `x-u${userId}-p${id}` : `d-u${userId}-a${id}`);
@@ -117,6 +125,11 @@ export const api = {
   showHome: () => invoke<void>('show_home'),
   openProfile: (kind: PageKind, id: number, owner?: number) => invoke<void>('open_profile', { kind, id, owner: owner ?? null }),
   pageAction: (action: 'back' | 'forward' | 'reload') => invoke<void>('page_action', { action }),
+  showTab: (id: number) => invoke<void>('show_tab', { id }),
+  closeTab: (id: number) => invoke<void>('close_tab', { id }),
+  newTab: (url?: string) => invoke<void>('new_tab', { url: url ?? null }),
+  cycleTab: (forward: boolean) => invoke<void>('cycle_tab', { forward }),
+  navigate: (address: string) => invoke<void>('navigate', { address }),
   teamUsers: () => invoke<DirectoryUser[]>('team_users'),
   adminData: () => invoke<AdminData>('admin_data'),
   userWorkspace: (userId: number) => invoke<Workspace>('user_workspace', { userId }),
@@ -130,6 +143,8 @@ export const events = {
   forcedLogout: (fn: (reason: string) => void): Promise<UnlistenFn> => listen<string>('forced-logout', e => fn(e.payload)),
   connection: (fn: (online: boolean) => void): Promise<UnlistenFn> => listen<boolean>('connection', e => fn(e.payload)),
   blocked: (fn: (url: string) => void): Promise<UnlistenFn> => listen<string>('blocked', e => fn(e.payload)),
+  /** A shortcut pressed inside a page: home, address, profile-1..9. */
+  shortcut: (fn: (name: string) => void): Promise<UnlistenFn> => listen<string>('shortcut', e => fn(e.payload)),
 };
 
 export function errorText(error: unknown): string {
