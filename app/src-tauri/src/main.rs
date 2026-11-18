@@ -623,6 +623,15 @@ fn main() {
     let mut context = tauri::generate_context!();
     updates::configure(&mut context);
     tauri::Builder::default()
+        // One Super ARTIKA per user: a second start (e.g. ARTIKA 1.3.15 forwarding its
+        // icon) brings the open window forward instead.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Pending::default())
         .setup(move |app| {

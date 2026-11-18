@@ -1,6 +1,6 @@
 [package]
 name = "super-artika"
-version = "0.10.1"
+version = "0.10.2"
 description = "Super ARTIKA Browser"
 edition = "2021"
 publish = false
@@ -17,6 +17,7 @@ url = "2"
 tokio = { version = "1", features = ["sync", "time"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-updater = "2"
+tauri-plugin-single-instance = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 artika-api = { path = "../../crates/api" }
 artika-policy = { path = "../../crates/policy" }

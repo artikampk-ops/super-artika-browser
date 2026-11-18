@@ -46,3 +46,24 @@ an update end to end; plain http is accepted only for such a loopback address.
   on 0.10.1 and was still signed in.
 - A feed offering "0.10.2" with a mismatched signature was downloaded and refused. No
   update was offered.
+
+## Moving PCs from ARTIKA 1.3.x (the 1.3.15 switch)
+
+ARTIKA 1.3.15 (artika-control-plane `desktop/src/main/super-artika-switch.js`) reads
+`handover.json` next to `latest.json` at every start:
+
+```
+node scripts/promote-release.mjs --handover pilot --pilot artika-1234abcd,artika-5678ef90
+node scripts/promote-release.mjs --handover all
+node scripts/promote-release.mjs --handover off
+```
+
+- **pilot** moves only the listed device IDs (shown on the sign-in screen and in the admin
+  panel); **all** moves every PC.
+- **What moving does.** 1.3.15 downloads Super ARTIKA from `latest.json` and checks its
+  signature with the same update key. It writes the hand-over file (device, sign-ins, X and
+  Discord cookies, tabs), installs Super ARTIKA, starts it, and closes. From then on the
+  ARTIKA icon opens Super ARTIKA.
+- **off** stops moving PCs and sends PCs that already moved back to 1.3.x. Their 1.3.x data
+  was never removed.
+- **If anything fails** (offline, a bad download), the PC simply stays on 1.3.x.
