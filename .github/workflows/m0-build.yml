@@ -3,7 +3,9 @@ name: M0 build
 on:
   push:
     branches: [master]
+    paths: ["spike/**", "assets/**", ".github/workflows/m0-build.yml"]
   pull_request:
+    paths: ["spike/**", "assets/**", ".github/workflows/m0-build.yml"]
   workflow_dispatch:
 
 permissions:

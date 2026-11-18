@@ -1,0 +1,11 @@
+[package]
+name = "artika-policy"
+description = "Which X and Discord pages and requests a restricted ARTIKA user may not use"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+regex.workspace = true
+url.workspace = true

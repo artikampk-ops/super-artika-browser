@@ -1,0 +1,17 @@
+[package]
+name = "artika-api"
+description = "Typed client for the existing ARTIKA control-plane server (Render)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
