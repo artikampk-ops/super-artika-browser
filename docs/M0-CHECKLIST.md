@@ -5,9 +5,11 @@
 The M0 app (`spike/m0`) is throwaway test code. It has no sign-in to the ARTIKA server; you sign in to X and Discord directly inside each test profile.
 
 ## Get the test app
-1. Open the GitHub **Actions** tab of this repo, open the latest **M0 build** run, and download the artifact:
-   - `m0-windows`: the NSIS installer `Super ARTIKA M0_0.0.1_x64-setup.exe`
-   - `m0-linux`: the AppImage and the `.deb`
+1. Open this repo's **Releases** on GitHub, open the private prerelease **M0 test build (latest)** (tag `m0-latest`; every push to master replaces its files), and download:
+   - Windows: the NSIS installer `Super ARTIKA M0_0.0.1_x64-setup.exe`
+   - Zorin: the `.AppImage` or the `.deb`
+
+   Or use the GitHub CLI: `gh release download m0-latest -R artikampk-ops/super-artika-browser`
 2. Windows: run the installer. It installs WebView2 if missing (Windows 10 normally already has it).
 3. Zorin: `chmod +x *.AppImage` then run it, or `sudo apt install ./super-artika-m0_*.deb`. The .deb pulls in `libwebkit2gtk-4.1-0`.
    - Write down the WebKitGTK version: `apt policy libwebkit2gtk-4.1-0`.
