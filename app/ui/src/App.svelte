@@ -33,8 +33,28 @@
     notice = null;
   }
 
+  // Booster signs out first; the result is shown on the sign-in screen.
+  async function boost() {
+    const r = await api.runBooster();
+    session = null;
+    const cleaned = r.profiles - r.failed;
+    notice = `Booster finished: cleaned ${cleaned} profile${cleaned === 1 ? '' : 's'} and removed ${r.cookies_removed} cookie${r.cookies_removed === 1 ? '' : 's'}${r.failed ? ` (${r.failed} could not be cleaned)` : ''}. Your X and Discord IDs are still signed in. Sign in again to continue.`;
+  }
+
+  // Keyboard/mouse input in the app counts as activity for idle logout (reported at most
+  // every 10 s).
+  let lastReport = 0;
+  function activity() {
+    const now = Date.now();
+    if (session && now - lastReport > 10_000) {
+      lastReport = now;
+      void api.reportActivity();
+    }
+  }
+
   onMount(() => {
     void boot();
+    for (const type of ['keydown', 'pointerdown', 'wheel', 'mousemove']) window.addEventListener(type, activity, { passive: true });
     const unlisten = [
       events.session(v => (session = v)),
       events.connection(v => (online = v)),
@@ -57,7 +77,7 @@
     {#if startupError}<p class="muted">{startupError} Retrying…</p>{/if}
   </div>
 {:else if session}
-  <Workspace {session} version={startup.version} {online} onSignOut={signOut} />
+  <Workspace {session} version={startup.version} {online} onSignOut={signOut} onBoost={boost} />
 {:else}
   <Login
     deviceId={startup.device_id}

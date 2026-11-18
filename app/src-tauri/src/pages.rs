@@ -98,6 +98,8 @@ fn labels() -> Vec<String> {
 }
 
 pub fn create(app: &AppHandle, spec: PageSpec, on_navigation: impl Fn(&Url) -> bool + Send + 'static) -> Result<(), String> {
+    // The folder also records which profiles exist on this PC (Booster, storage limit).
+    let _ = std::fs::create_dir_all(&spec.data_dir);
     LABELS.lock().unwrap().insert(spec.label.clone());
     let result = engine::create(app, &spec, on_navigation);
     if result.is_err() {
@@ -155,6 +157,20 @@ pub fn read_cookies(app: &AppHandle, label: &str, url: &str) -> Vec<PageCookie> 
 /// main thread.
 pub fn write_cookies(app: &AppHandle, label: &str, remove: &[PageCookie], add: &[PageCookie]) -> Result<(), String> {
     engine::write_cookies(app, label, remove.to_vec(), add.to_vec())
+}
+
+/// Is this cookie an X or Discord sign-in (kept by Booster)?
+pub fn is_id_cookie_domain(domain: &str) -> bool {
+    let d = domain.trim_start_matches('.').to_ascii_lowercase();
+    ["x.com", "twitter.com", "discord.com", "discordapp.com"].iter().any(|r| d == *r || d.ends_with(&format!(".{r}")))
+}
+
+/// Booster for one profile: removes every cookie that is not an X or Discord sign-in and
+/// empties the HTTP cache, offline site caches and service workers. Local Storage (the
+/// Discord token) and IndexedDB (X chat keys) stay. `label` is a page of that profile
+/// (Windows); on Linux the profile must have no loaded page. Returns cookies removed.
+pub fn boost(app: &AppHandle, label: &str, data_dir: &std::path::Path) -> Result<usize, String> {
+    engine::boost(app, label, data_dir)
 }
 
 /// Moves keyboard focus into the page.
@@ -325,7 +341,7 @@ mod engine {
     mod native {
         use super::super::PageCookie;
         use webview2_com::Microsoft::Web::WebView2::Win32::*;
-        use webview2_com::{take_pwstr, wait_with_pump, GetCookiesCompletedHandler};
+        use webview2_com::{take_pwstr, wait_with_pump, ClearBrowsingDataCompletedHandler, GetCookiesCompletedHandler};
         use windows::core::{Interface, BOOL, HSTRING, PWSTR};
         use windows::Win32::Foundation::E_UNEXPECTED;
         use wry::{WebView, WebViewExtWindows};
@@ -418,6 +434,55 @@ mod engine {
             wait_with_pump(rx).map_err(|e| e.to_string())?.map_err(|e: windows::core::Error| e.to_string())
         }
 
+        pub fn boost(w: &WebView) -> Result<usize, String> {
+            let manager = manager(w).map_err(|e| e.to_string())?;
+            // Every cookie of the profile (no address = all).
+            let (tx, rx) = std::sync::mpsc::channel();
+            unsafe {
+                manager
+                    .GetCookies(
+                        windows::core::PCWSTR::null(),
+                        &GetCookiesCompletedHandler::create(Box::new(move |error, list| {
+                            let result = (|| {
+                                error?;
+                                let mut out = Vec::new();
+                                if let Some(list) = list {
+                                    let mut count = 0;
+                                    list.Count(&mut count)?;
+                                    for i in 0..count {
+                                        if let Ok(cookie) = read(&list.GetValueAtIndex(i)?) {
+                                            out.push(cookie);
+                                        }
+                                    }
+                                }
+                                Ok(out)
+                            })();
+                            tx.send(result).map_err(|_| windows::core::Error::from(E_UNEXPECTED))
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            let all: Vec<PageCookie> = wait_with_pump(rx).map_err(|e| e.to_string())?.map_err(|e: windows::core::Error| e.to_string())?;
+            let remove: Vec<PageCookie> = all.into_iter().filter(|c| !super::super::is_id_cookie_domain(&c.domain)).collect();
+            write(w, &remove, &[])?;
+            // HTTP cache, offline site caches and service workers; never DOM storage.
+            let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(
+                COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0 | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE.0 | COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS.0,
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            unsafe {
+                let profile: ICoreWebView2Profile2 = w.webview().cast::<ICoreWebView2_13>().and_then(|v| v.Profile()).and_then(|p| p.cast()).map_err(|e| e.to_string())?;
+                profile
+                    .ClearBrowsingData(
+                        kinds,
+                        &ClearBrowsingDataCompletedHandler::create(Box::new(move |result| tx.send(result).map_err(|_| windows::core::Error::from(E_UNEXPECTED)))),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            wait_with_pump(rx).map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(remove.len())
+        }
+
         pub fn write(w: &WebView, remove: &[PageCookie], add: &[PageCookie]) -> Result<(), String> {
             let manager = manager(w).map_err(|e| e.to_string())?;
             unsafe {
@@ -443,6 +508,16 @@ mod engine {
             out
         })
         .unwrap_or_default()
+    }
+
+    pub fn boost(app: &AppHandle, label: &str, _data_dir: &std::path::Path) -> Result<usize, String> {
+        let label = label.to_string();
+        on_main(app, move || {
+            let mut result = Err("the page is gone".to_string());
+            with_page(&label, |w| result = native::boost(w));
+            result
+        })
+        .unwrap_or_else(|| Err("the window did not respond".into()))
     }
 
     pub fn write_cookies(app: &AppHandle, label: &str, remove: Vec<super::PageCookie>, add: Vec<super::PageCookie>) -> Result<(), String> {
@@ -592,6 +667,39 @@ mod engine {
 
     #[cfg(not(target_os = "linux"))]
     fn release_network_process(_dir: &std::path::Path) {}
+
+    /// Linux Booster: with the profile's network process stopped, edit its cookie file
+    /// (Mozilla text format) and remove its cache folders.
+    pub fn boost(_app: &AppHandle, _label: &str, dir: &std::path::Path) -> Result<usize, String> {
+        if DIRS.lock().unwrap().as_ref().is_some_and(|d| d.values().any(|v| v == dir)) {
+            return Err("the profile is open".into());
+        }
+        release_network_process(dir);
+        std::thread::sleep(Duration::from_millis(500));
+        let mut removed = 0;
+        let file = dir.join("cookies");
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            let kept: Vec<&str> = text
+                .lines()
+                .filter(|line| {
+                    let cookie = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+                    if line.trim().is_empty() || (line.starts_with('#') && !line.starts_with("#HttpOnly_")) {
+                        return true;
+                    }
+                    let keep = super::is_id_cookie_domain(cookie.split('\t').next().unwrap_or(""));
+                    removed += usize::from(!keep);
+                    keep
+                })
+                .collect();
+            let tmp = dir.join("cookies.tmp");
+            std::fs::write(&tmp, kept.join("\n") + "\n").map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+        }
+        for cache in ["WebKitCache", "CacheStorage", "serviceworkers"] {
+            let _ = std::fs::remove_dir_all(dir.join(cache));
+        }
+        Ok(removed)
+    }
 
     pub fn place(app: &AppHandle, label: &str, show: bool, (x, y, width, height): (f64, f64, f64, f64)) {
         let label = label.to_string();

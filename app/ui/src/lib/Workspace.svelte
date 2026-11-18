@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, errorText, events, pageKey, type DirectoryUser, type InboxView, type Notice, type PageKind, type PagesView, type SessionView, type Workspace as WorkspaceData } from './api';
+  import ConfirmDialog from './ConfirmDialog.svelte';
   import Home from './Home.svelte';
   import Inbox from './Inbox.svelte';
   import Icon from './Icon.svelte';
@@ -10,7 +11,8 @@
   import ThemeSwitch from './ThemeSwitch.svelte';
   import { canManage, displayName, isAdmin, roleLabel } from './roles';
 
-  let { session, version, online, onSignOut }: { session: SessionView; version: string; online: boolean; onSignOut: () => void } = $props();
+  let { session, version, online, onSignOut, onBoost }: { session: SessionView; version: string; online: boolean; onSignOut: () => void; onBoost: () => Promise<void> } = $props();
+  let boostAsk = $state(false);
 
   type View = 'home' | 'people' | 'profiles' | 'inbox';
   let view = $state<View>('home');
@@ -246,6 +248,7 @@
       </form>
       {#if !online}<span class="chip warn">Offline · retrying</span>{/if}
       {#if error}<span class="chip warn" title={error}>{error}</span>{/if}
+      <button class="icon-btn" onclick={async () => { await show(view); boostAsk = true; }} aria-label="Booster" title="Booster: clear caches, keep X and Discord sign-ins"><Icon name="zap" /></button>
       <button class="icon-btn bell" class:on={!activeTab && view === 'inbox'} onclick={() => show('inbox')} aria-label="Notifications" title="Notifications">
         <Icon name="bell" />{#if unreadNotices}<span class="badge">{unreadNotices > 99 ? '99+' : unreadNotices}</span>{/if}
       </button>
@@ -265,6 +268,12 @@
     </div>
   </section>
 </div>
+
+{#if boostAsk}
+  <ConfirmDialog title="Clear caches and start fresh?" confirmLabel="Run Booster" danger={false}
+    text="Booster closes every tab, signs you out of ARTIKA, and clears caches and other sites' cookies in every profile on this PC. Your X and Discord IDs stay signed in."
+    onClose={() => (boostAsk = false)} onConfirm={async () => { await onBoost(); boostAsk = false; }} />
+{/if}
 
 <style>
   .frame { display: grid; grid-template-columns: 248px 1fr; height: 100%; }

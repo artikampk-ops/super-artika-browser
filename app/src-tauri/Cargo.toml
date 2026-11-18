@@ -1,6 +1,6 @@
 [package]
 name = "super-artika"
-version = "0.6.1"
+version = "0.7.0"
 description = "Super ARTIKA Browser"
 edition = "2021"
 publish = false
@@ -28,7 +28,7 @@ artika-transfer = { path = "../../crates/transfer" }
 wry = "0.57"
 # Same versions as wry 0.57, for WebView2's cookie manager.
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
 
 # Linux: pages are placed with GTK directly (Tauri stacks child webviews). Same gtk as tauri.
 [target.'cfg(target_os = "linux")'.dependencies]

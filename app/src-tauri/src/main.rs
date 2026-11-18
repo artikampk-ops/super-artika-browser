@@ -12,6 +12,7 @@ mod notify;
 mod pages;
 mod team;
 mod transfer;
+mod upkeep;
 
 use artika_api::{Client, User, Workspace};
 use artika_store::Vault;
@@ -637,6 +638,7 @@ fn main() {
             start_maintenance_check(app.handle().clone());
             notify::start(app.handle().clone());
             transfer::start(app.handle().clone());
+            upkeep::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -657,6 +659,8 @@ fn main() {
             notify::inbox_dismiss,
             notify::inbox_clear,
             transfer::send_session,
+            upkeep::run_booster,
+            upkeep::report_activity,
             transfer::send_all_sessions,
             team::team_users,
             team::admin_data,

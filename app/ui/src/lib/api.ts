@@ -162,6 +162,9 @@ export const api = {
   inboxClear: () => invoke<void>('inbox_clear'),
   /** Admins: send a profile's sign-in (as stored on this PC) to the person's devices. */
   sendSession: (kind: PageKind, owner: number, profile: number) => invoke<{ devices: number }>('send_session', { kind, owner, profile }),
+  /** Signs out, then clears caches and non-X/Discord cookies in every profile. */
+  runBooster: () => invoke<{ profiles: number; failed: number; cookies_removed: number }>('run_booster'),
+  reportActivity: () => invoke<void>('report_activity'),
   sendAllSessions: (owner: number) => invoke<TransferProgress>('send_all_sessions', { owner }),
   teamUsers: () => invoke<DirectoryUser[]>('team_users'),
   adminData: () => invoke<AdminData>('admin_data'),

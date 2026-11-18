@@ -20,6 +20,11 @@
   // Discord removes its token from localStorage while it runs; the token its own API
   // requests carry is kept here so an admin can send this sign-in (as 1.3.14 did).
   let discordToken = null;
+  // Last keyboard/mouse input, for idle logout (ARTIKA_IDLE_LOGOUT_MINUTES).
+  let lastInput = Date.now();
+  for (const type of ['keydown', 'pointerdown', 'mousedown', 'wheel', 'touchstart', 'mousemove']) {
+    window.addEventListener(type, () => { lastInput = Date.now(); }, { capture: true, passive: true });
+  }
   const noteAuth = (url, value) => {
     try {
       if (isDiscord && value && new URL(url, location.href).pathname.startsWith('/api/')) discordToken = String(value);
@@ -30,7 +35,7 @@
     if (events.length > 200) events.shift();
   };
   Object.defineProperty(window, '__artikaSite', {
-    value: Object.freeze({ drain: () => events.splice(0, events.length), engine: navigator.userAgent, discordToken: () => discordToken }),
+    value: Object.freeze({ drain: () => events.splice(0, events.length), engine: navigator.userAgent, discordToken: () => discordToken, lastInput: () => lastInput }),
     configurable: false, enumerable: false, writable: false,
   });
   push('injected', { ua: navigator.userAgent });
