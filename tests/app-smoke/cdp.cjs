@@ -12,7 +12,7 @@ const fs = require('fs');
 const path = require('path');
 
 async function targets() {
-  return (await fetch('http://127.0.0.1:9222/json')).json();
+  return (await fetch(`http://127.0.0.1:${process.env.CDP_PORT || 9222}/json`)).json();
 }
 
 async function session(urlPart) {

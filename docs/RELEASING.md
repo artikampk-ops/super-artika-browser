@@ -67,3 +67,21 @@ node scripts/promote-release.mjs --handover off
 - **off** stops moving PCs and sends PCs that already moved back to 1.3.x. Their 1.3.x data
   was never removed.
 - **If anything fails** (offline, a bad download), the PC simply stays on 1.3.x.
+
+### Switch tested on this PC (19 Nov 2026)
+
+The test used ARTIKA 1.3.15 (branch `super-artika-handover`), a local test server, and a
+local feed with 0.10.2 and `pilot` for this PC's 1.3.15 device.
+- **Feed missing** (the real feed doesn't exist yet): 1.3.15 opened as normal.
+- **Pilot:**
+  - It downloaded Super ARTIKA, verified its signature and wrote the hand-over.
+  - It installed 0.10.2 silently, started it and closed itself.
+  - Super ARTIKA used 1.3.15's approved device (no new device to approve). X Alpha had
+    the cookie set in 1.3.15.
+- **Started again:** 1.3.15 closed at once and Super ARTIKA stayed a single instance.
+- **`off`:** 1.3.15 opened as normal again.
+- **Found and fixed:** packaged Electron has no BLAKE2b, so 1.3.15 carries its own
+  (`blake2b.js`). Failures are logged to `super-artika-switch.log` in 1.3.x's data folder.
+- **Sign-in:** 1.3.x forgets its sign-in on a normal close, so most staff sign in once in
+  Super ARTIKA. Their PC is already approved, and their X/Discord profiles are already
+  signed in.

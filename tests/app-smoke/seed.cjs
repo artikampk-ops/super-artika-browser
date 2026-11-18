@@ -59,7 +59,9 @@ async function approve() {
     const { res } = await call('POST', '/api/admin/login', { username: env.ARTIKA_ADMIN_USER, password: env.ARTIKA_ADMIN_PASSWORD });
     return res.headers.getSetCookie().find(c => c.startsWith('artika_admin_session=')).split(';')[0];
   })()) });
-  const device = json.devices.filter(d => d.id !== state.scriptDevice?.id && /Super ARTIKA/.test(d.platform || '')).sort((a, b) => b.first_seen - a.first_seen)[0];
+  // "approve legacy" approves the newest ARTIKA 1.3.x device instead of a Super ARTIKA one.
+  const legacy = process.argv[3] === 'legacy';
+  const device = json.devices.filter(d => d.id !== state.scriptDevice?.id && (legacy ? !/Super ARTIKA/.test(d.platform || '') : /Super ARTIKA/.test(d.platform || ''))).sort((a, b) => b.first_seen - a.first_seen)[0];
   if (!device) throw new Error('No Super ARTIKA device has registered yet');
   await act('device-enable', { device_id: device.id });
   for (const username of [env.ARTIKA_FIRST_USER, env.EMPLOYEE_USER]) await act('bind-device', { device_id: device.id, username });
