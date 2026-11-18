@@ -618,7 +618,25 @@ fn start_maintenance_check(app: AppHandle) {
     });
 }
 
+// Linux display settings, set before GTK starts. On a Wayland desktop (Zorin 18's default)
+// Super ARTIKA runs through XWayland, the setup its page layering is tested on, unless
+// ARTIKA_NATIVE_WAYLAND=1. WebKit's DMA-BUF renderer is off: on older Intel graphics it can
+// leave the window blank. Anything already set by the user wins.
+#[cfg(target_os = "linux")]
+fn linux_display_defaults() {
+    use std::env;
+    let set = |key: &str| env::var_os(key).is_some_and(|v| !v.is_empty());
+    if set("WAYLAND_DISPLAY") && set("DISPLAY") && !set("GDK_BACKEND") && env::var("ARTIKA_NATIVE_WAYLAND").as_deref() != Ok("1") {
+        env::set_var("GDK_BACKEND", "x11");
+    }
+    if !set("WEBKIT_DISABLE_DMABUF_RENDERER") {
+        env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    linux_display_defaults();
     let api = Client::new(&auth::server_url()).expect("valid ARTIKA server address");
     let mut context = tauri::generate_context!();
     updates::configure(&mut context);
