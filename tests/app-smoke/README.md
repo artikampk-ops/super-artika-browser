@@ -73,3 +73,38 @@ Session transfer, using test cookies (`auth_token`, `artika_marker`):
 
 Not covered (needs real accounts): sending a Discord sign-in, and X's unread count for
 suspended profiles.
+
+## 0.7–0.9 runs (19 Nov 2026)
+
+Hand-over (`handover-e2e.cjs` plays ARTIKA 1.3.15 with its own exporter module):
+- **Windows (real DPAPI):** Super ARTIKA started already signed in as the team lead, on
+  the handed-over device. No new device appeared for approval. It brought X Alpha's
+  cookie (`.x.com`), the saved tab and the transfer key across, and deleted the
+  hand-over files.
+- **Linux (WSL):** the same with a Linux-style key file. Both profiles were installed,
+  including the Discord token, which needed a hidden discord.com page.
+
+Booster:
+- **Windows:** another site's cookie was removed from X Alpha's store; all 10 X cookies
+  stayed.
+- **Linux (`linux-boost.sh`):** the same, and the WebKit cache folder was removed.
+
+Idle logout (`ARTIKA_IDLE_LOGOUT_MINUTES=2`): signed out after 2 minutes with the
+message. Scripted clicks don't count as input.
+
+Saved logins and autofill:
+- The owner saved X Alpha's login (shown correctly for 15 s) and sent X Alpha with it.
+- The team lead's PC received it. When X Alpha showed X's sign-in, the form filled the
+  username and pressed "Continue", then filled the password.
+- X's sign-in has changed since 1.3.14, which would no longer have filled it: it now
+  lives on `x.com/` and `/i/jf/onboarding/web`, uses `autocomplete="username webauthn"`,
+  has an invisible password field, and draws "Continue" as a div.
+
+ID Manager: opens with the user's profiles and toggles. Creating it from the main thread
+hung on Windows (fixed in 0.9.1).
+
+Mass unfollow: the queue and panel are in X pages. A real run needs a real X account.
+
+WSLg tips:
+- A Linux window gets the keyboard only when it opens.
+- Start the app with `GDK_BACKEND=x11` so xdotool can see it.

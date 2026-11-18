@@ -1,7 +1,9 @@
 // Plays ARTIKA 1.3.15 for the hand-over test, against the local test server:
 // registers and approves a "1.3.15" device, signs the team lead in on it, and writes the
 // hand-over file into Super ARTIKA's data folder with 1.3.15's own exporter module.
-//   node handover-e2e.cjs <path to artika-control-plane handover-export.js>
+//   node handover-e2e.cjs <path to artika-control-plane handover-export.js> [<folder> linux]
+// (by default into this Windows user's Super ARTIKA folder with DPAPI; give a folder and
+// "linux" to write a Linux-style hand-over, e.g. into WSL's ~/.local/share/com.artika.super/handover)
 // Close Super ARTIKA first; start it afterwards with ARTIKA_SERVER_URL=http://127.0.0.1:8787.
 const fs = require('fs');
 const path = require('path');
@@ -18,7 +20,7 @@ async function call(method, url, body, headers = {}) {
 }
 
 (async () => {
-  const { json: device } = await call('POST', '/api/register', { token: '', name: 'handover-pc', hostname: 'handover-pc', platform: 'Windows_NT x64 ARTIKA Browser 1.3.15', version: '1.3.15' });
+  const { json: device } = await call('POST', '/api/register', { token: '', name: 'handover-pc', hostname: 'handover-pc', platform: `${process.argv[4] === 'linux' ? 'Linux' : 'Windows_NT'} x64 ARTIKA Browser 1.3.15`, version: '1.3.15' });
   const { res } = await call('POST', '/api/admin/login', { username: env.ARTIKA_ADMIN_USER, password: env.ARTIKA_ADMIN_PASSWORD });
   const cookie = res.headers.getSetCookie().find(c => c.startsWith('artika_admin_session=')).split(';')[0];
   await call('POST', '/api/admin/action', { action: 'device-enable', device_id: device.id }, { cookie });
@@ -42,5 +44,6 @@ async function call(method, url, body, headers = {}) {
     ],
     tabs: [{ kind: 'x', user_id: lead.id, profile_id: alpha.id, url: 'https://x.com/explore', title: 'Explore' }],
   });
-  console.log('hand-over written to', writeHandover(payload), 'for device', device.id);
+  const [dir, platform] = process.argv.slice(3);
+  console.log('hand-over written to', writeHandover(payload, dir ? { dir, platform: platform || process.platform } : {}), 'for device', device.id);
 })().catch(e => { console.error(e.message); process.exit(1); });
