@@ -5,7 +5,11 @@
 //!   shell's) and are isolated by WebView2 *profile names*, so every profile shares one
 //!   browser, GPU and network process. Measured in M0: 3 X pages 1488 MB, against 2471 MB
 //!   with a browser per profile (docs/M0-RESULTS.md).
-//! - **Linux:** Tauri child webviews, one WebKitGTK data folder per profile.
+//! - **Linux:** Tauri child webviews, one WebKitGTK data folder per profile. Each profile
+//!   gets its own WebKit network process (~100 MB), which WebKitGTK 2.50 never ends, even
+//!   after the profile's page closes (tauri-apps/tauri#14626). So when a page is suspended
+//!   we end that profile's network process ourselves; WebKit starts a new one the next time
+//!   the profile opens.
 //!
 //! Functions that return data must be called from a worker thread, never the main thread.
 
@@ -172,9 +176,19 @@ mod engine {
 #[cfg(not(windows))]
 mod engine {
     use super::PageSpec;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::Duration;
     use tauri::webview::WebviewBuilder;
     use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl};
     use url::Url;
+
+    /// Each open page's profile data folder, by page label.
+    static DIRS: Mutex<Option<HashMap<String, PathBuf>>> = Mutex::new(None);
+    /// Time for a closed page's last cookie and storage writes to land before its network
+    /// process is ended.
+    const SETTLE: Duration = Duration::from_secs(4);
 
     pub fn create(app: &AppHandle, spec: &PageSpec, on_navigation: impl Fn(&Url) -> bool + Send + 'static) -> Result<(), String> {
         let window = app.get_window("main").ok_or("no main window")?;
@@ -187,6 +201,7 @@ mod engine {
             .add_child(builder, LogicalPosition::new(0.0, 0.0), LogicalSize::new(10.0, 10.0))
             .map_err(|e| e.to_string())?;
         let _ = webview.hide();
+        DIRS.lock().unwrap().get_or_insert_with(HashMap::new).insert(spec.label.clone(), spec.data_dir.clone());
         Ok(())
     }
 
@@ -194,7 +209,42 @@ mod engine {
         if let Some(w) = app.get_webview(label) {
             let _ = w.close();
         }
+        let dir = DIRS.lock().unwrap().as_mut().and_then(|d| d.remove(label));
+        if let Some(dir) = dir {
+            std::thread::spawn(move || {
+                std::thread::sleep(SETTLE);
+                // Opened again in the meantime: its network process is in use.
+                if DIRS.lock().unwrap().as_ref().is_some_and(|d| d.values().any(|v| v == &dir)) {
+                    return;
+                }
+                release_network_process(&dir);
+            });
+        }
     }
+
+    /// Ends the WebKit network process that serves the profile in `dir` (the one holding
+    /// `dir/cookies` open). Only processes of this user that hold a file in `dir` qualify,
+    /// so the shell's and other apps' processes are never touched.
+    #[cfg(target_os = "linux")]
+    fn release_network_process(dir: &std::path::Path) {
+        let Ok(entries) = std::fs::read_dir("/proc") else { return };
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            if !String::from_utf8_lossy(&cmdline).contains("WebKitNetworkProcess") {
+                continue;
+            }
+            let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+            let serves_profile = fds.flatten().any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target.starts_with(dir)));
+            if serves_profile {
+                let _ = std::process::Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
+                eprintln!("released the network process {pid} of {}", dir.display());
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn release_network_process(_dir: &std::path::Path) {}
 
     pub fn place(app: &AppHandle, label: &str, show: bool, (x, y, width, height): (f64, f64, f64, f64)) {
         if let Some(w) = app.get_webview(label) {
