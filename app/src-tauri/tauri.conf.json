@@ -29,7 +29,7 @@
       "icons/icon.png",
       "icons/icon.ico"
     ],
-    "category": "Network",
+    "category": "Productivity",
     "shortDescription": "ARTIKA workspace browser",
     "windows": {
       "webviewInstallMode": {
