@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Super ARTIKA M0</title>
+  <link rel="stylesheet" href="shell.css">
+</head>
+<body>
+  <header>
+    <div class="row" id="profiles"></div>
+    <div class="row controls">
+      <label>Live pages
+        <select id="budget">
+          <option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option><option>10</option>
+        </select>
+      </label>
+      <label>User agent
+        <select id="ua">
+          <option value="default">Engine default</option>
+          <option value="safari">Safari</option>
+          <option value="chrome">Chrome</option>
+        </select>
+      </label>
+      <form id="go"><input id="address" placeholder="Address (active profile)" autocomplete="off"><button>Go</button></form>
+      <button id="reload" title="Reload active page">⟳</button>
+      <button id="cookies">Cookie probe</button>
+      <button id="badge">Unread probe</button>
+      <button id="suspend">Suspend active</button>
+      <button id="suspendAll">Suspend all</button>
+      <button id="log">Log</button>
+    </div>
+    <div class="row status"><span id="engine"></span><span id="memory">memory: …</span><span id="last"></span></div>
+  </header>
+  <main id="logPanel" hidden>
+    <p>Measurements CSV: <code id="csv"></code></p>
+    <pre id="logText"></pre>
+  </main>
+  <script src="shell.js"></script>
+</body>
+</html>

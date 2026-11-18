@@ -1,0 +1,5 @@
+node_modules/
+target/
+spike/m0/src-tauri/gen/
+spike/m0/src-tauri/icons/
+*.csv
