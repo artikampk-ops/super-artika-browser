@@ -11,10 +11,14 @@
   // People: the directory (everyone for admins, else your own team) and one person's
   // details, workspace and the actions you may take on them. Replaces 1.3.14's Directory,
   // SearchBar, User Management, Team Dashboard and the per-user Profiles/Discord screens.
-  let { session, liveKeys, onOpen }: {
+  // With `focus`, only that person's page is shown (no directory), with a Back button:
+  // the 1.3.x "<name>'s profiles" page opened from the dashboards.
+  let { session, liveKeys, onOpen, focus = null, onBack }: {
     session: SessionView;
     liveKeys: string[];
     onOpen: (kind: PageKind, id: number, owner: DirectoryUser, workspace: Workspace) => void;
+    focus?: number | null;
+    onBack?: () => void;
   } = $props();
 
   const me = $derived(session.user);
@@ -169,6 +173,7 @@
         workspace = null;
         await load();
         done(`${displayName(p)} was deleted.`);
+        onBack?.();
       },
     };
   }
@@ -239,8 +244,8 @@
   onMount(() => {
     void loadSaved();
     void load().then(() => {
-      const first = people.find(p => p.id === me.id);
-      if (first && !admin) void select(first);
+      const first = people.find(p => p.id === (focus ?? me.id));
+      if (first && (focus != null || !admin)) void select(first);
     });
     // Online dots: the server counts anyone seen in the last 75 s.
     const timer = setInterval(load, 30_000);
@@ -264,7 +269,8 @@
   {#if expanded[p.id]}{#each kids as k (k.id)}{@render node(k, depth + 1)}{/each}{/if}
 {/snippet}
 
-<section class="people">
+<section class="people" class:focused={focus != null}>
+  {#if focus == null}
   <aside class="dir">
     <div class="dir-head">
       <h2>People</h2>
@@ -290,10 +296,14 @@
       {/if}
     </div>
   </aside>
+  {/if}
 
   <div class="detail">
+    {#if onBack}<button class="btn small back" onclick={onBack}><Icon name="back" size={15} /> Back</button>{/if}
     {#if note}<div class="ok-note" role="status">{note}</div>{/if}
-    {#if !selected}
+    {#if !selected && focus != null}
+      <p class="muted">Loading…</p>
+    {:else if !selected}
       <div class="empty">
         <Icon name="users" size={34} />
         <h3>Choose a person</h3>
@@ -403,6 +413,8 @@
 
 <style>
   .people { height: 100%; display: grid; grid-template-columns: 320px 1fr; min-height: 0; }
+  .people.focused { grid-template-columns: 1fr; }
+  .back { justify-self: start; }
   .dir { display: grid; grid-template-rows: auto auto auto 1fr; gap: 10px; padding: 22px 14px 12px 20px; border-right: 1px solid var(--line); min-height: 0; }
   .dir-head { display: flex; align-items: center; justify-content: space-between; }
   .dir-head h2 { font-size: 20px; }

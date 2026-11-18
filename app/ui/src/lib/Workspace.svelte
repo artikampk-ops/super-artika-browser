@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api, errorText, events, pageKey, type DirectoryUser, type InboxView, type Notice, type UpdateReady, type PageKind, type PagesView, type SessionView, type Workspace as WorkspaceData } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import Dashboard from './Dashboard.svelte';
   import Home from './Home.svelte';
   import Inbox from './Inbox.svelte';
   import Icon from './Icon.svelte';
@@ -26,7 +27,7 @@
     }
   }
 
-  type View = 'home' | 'people' | 'profiles' | 'inbox' | 'logins';
+  type View = 'home' | 'people' | 'profiles' | 'inbox' | 'logins' | 'person';
   let view = $state<View>('home');
   let pages = $state<PagesView>({ active: null, tabs: [] });
   let address: HTMLInputElement | undefined = $state();
@@ -40,9 +41,37 @@
   let others = $state<Record<number, { name: string; workspace: WorkspaceData }>>({});
 
   const me = $derived(session.user);
-  const showPeople = $derived(isAdmin(me.role) || canManage(me.role));
-  const showProfiles = $derived(isAdmin(me.role));
-  const showLogins = $derived(me.role === 'super_admin');
+  // Admins and managers get the 1.3.x dashboards (Command Center / Team Dashboard) as
+  // their home; People, X profiles and Saved logins live in its tabs, as before.
+  const dashboard = $derived(isAdmin(me.role) || canManage(me.role));
+  const showPeople = false;
+  const showProfiles = false;
+  const showLogins = false;
+  // A person's workspace opened from the dashboard (1.3.x "<name>'s profiles").
+  let person = $state<DirectoryUser | null>(null);
+  const personEntries = $derived.by(() => {
+    if (!person || person.id === me.id) return [];
+    const ws = others[person.id]?.workspace;
+    if (!ws) return [];
+    const discord = ws.discord_accounts.length ? ws.discord_accounts : [{ id: 0, user_id: person.id, name: 'Discord' }];
+    return [...ws.profiles.map(p => ({ kind: 'x' as PageKind, id: p.id, name: p.name })), ...discord.map(d => ({ kind: 'discord' as PageKind, id: d.id, name: d.name }))];
+  });
+
+  async function openPerson(p: DirectoryUser) {
+    person = p;
+    await show('person');
+    if (p.id === me.id) return;
+    try {
+      others[p.id] = { name: displayName(p), workspace: await api.userWorkspace(p.id) };
+    } catch (e) {
+      error = errorText(e);
+    }
+  }
+
+  function backToDashboard() {
+    person = null;
+    void show('home');
+  }
   const discord = $derived(session.workspace.discord_accounts.length ? session.workspace.discord_accounts : [{ id: 0, user_id: me.id, name: 'Discord' }]);
   const entries = $derived([
     ...session.workspace.profiles.map(p => ({ kind: 'x' as PageKind, id: p.id, name: p.name })),
@@ -199,7 +228,7 @@
   <nav class="side">
     <button class="brand" onclick={() => show('home')} title="Home (Ctrl+H)"><Logo height={24} /></button>
     <div class="nav">
-      <button class="item" class:on={!pages.active && view === 'home'} onclick={() => show('home')}><Icon name="home" /> Home</button>
+      <button class="item" class:on={!pages.active && view === 'home'} onclick={backToDashboard}><Icon name={dashboard ? 'users' : 'home'} /> {dashboard ? 'Dashboard' : 'Home'}</button>
       {#if showPeople}<button class="item" class:on={!pages.active && view === 'people'} onclick={() => show('people')}><Icon name="users" /> People</button>{/if}
       {#if showProfiles}<button class="item" class:on={!pages.active && view === 'profiles'} onclick={() => show('profiles')}><Icon name="layers" /> X profiles</button>{/if}
       {#if showLogins}<button class="item" class:on={!pages.active && view === 'logins'} onclick={() => show('logins')}><Icon name="key" /> Saved logins</button>{/if}
@@ -215,9 +244,21 @@
           {#if opening === key}<span class="muted small">…</span>{:else if liveKeys.includes(key)}<span class="live" title="Loaded"></span>{/if}
         </button>
       {/each}
-      {#if teamPages.length}
+      {#if person && personEntries.length}
+        <div class="group person-head"><span>{displayName(person)}’s profiles</span></div>
+        {#each personEntries as entry (entry.kind + entry.id)}
+          {@const key = pageKey(person.id, entry.kind, entry.id)}
+          <button class="item" class:on={activeKey === key} onclick={() => person && open(entry.kind, entry.id, person.id)}>
+            <span class="dot {entry.kind}"><Icon name={entry.kind === 'x' ? 'x' : 'discord'} size={12} /></span>
+            <span class="label">{entry.name}</span>
+            {#if liveKeys.includes(key)}<span class="live" title="Loaded"></span>{/if}
+          </button>
+        {/each}
+        <button class="item back-item" onclick={backToDashboard}><Icon name="back" size={15} /> Back to {isAdmin(me.role) ? 'Command Center' : 'team'}</button>
+      {/if}
+      {#if teamPages.filter(t => t.owner !== person?.id).length}
         <div class="group">Team pages</div>
-        {#each teamPages as t (t.key)}
+        {#each teamPages.filter(t => t.owner !== person?.id) as t (t.key)}
           <button class="item two" class:on={activeKey === t.key} onclick={() => open(t.kind, t.profile, t.owner)}>
             <span class="dot {t.kind}"><Icon name={t.kind === 'x' ? 'x' : 'discord'} size={12} /></span>
             <span class="label"><span>{t.name}</span><span class="muted small">{t.ownerName}</span></span>
@@ -250,7 +291,7 @@
           <button class="icon-btn new" onclick={() => run(() => api.newTab())} aria-label="New tab" title="New tab (Ctrl+T)"><Icon name="plus" size={16} /></button>
         </div>
       {:else}
-        <strong class="screen">{({ people: 'People', profiles: 'X profiles', inbox: 'Notifications', logins: 'Saved logins', home: 'Home' })[view]}</strong>
+        <strong class="screen">{view === 'person' && person ? `${displayName(person)}’s profiles` : ({ people: 'People', profiles: 'X profiles', inbox: 'Notifications', logins: 'Saved logins', person: 'Profiles', home: dashboard ? (isAdmin(me.role) ? 'Command Center' : 'Team Dashboard') : 'Home' })[view]}</strong>
       {/if}
     </div>
     <div class="toolbar">
@@ -279,6 +320,12 @@
           <SavedLogins />
         {:else if view === 'inbox'}
           <Inbox {inbox} {profileName} onOpen={openNotice} />
+        {:else if view === 'person' && person}
+          {#key person.id}
+            <People {session} liveKeys={openKeys} onOpen={openForPerson} focus={person.id} onBack={backToDashboard} />
+          {/key}
+        {:else if dashboard}
+          <Dashboard {session} onOpenPerson={openPerson} />
         {:else}
           <Home {session} liveKeys={openKeys} onOpen={open} />
         {/if}
@@ -309,6 +356,7 @@
   .dot { flex: none; width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; color: #fff; }
   .dot.x { background: #111; }
   .dot.discord { background: #5865f2; }
+  .back-item { color: var(--accent); }
   .live { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
   .count { flex: none; min-width: 20px; height: 18px; padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-size: 11px; font-weight: 700; display: grid; place-items: center; }
   .bell { position: relative; }
