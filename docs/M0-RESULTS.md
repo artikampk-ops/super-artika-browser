@@ -54,7 +54,26 @@ X load time was 4–27 s in M0 and 4–8 s in Electron. Discord took 24 s in bot
 
 **Conclusion so far: Tauri on Windows doesn't save memory per page.** With one profile it's lighter, and it gives memory back better when pages close. With several profiles open it uses about 400–800 MB *more*, because each profile starts its own WebView2 browser. The page itself (X, Discord) is most of the cost in both engines. **The big saving is the live-page budget:** limiting how many pages stay loaded, plus checking unread counts without loading pages. That works in either engine.
 
+## Shared WebView2 browser for all profiles (the Tauri fix)
+`M0_SHARED=1`: X and Discord pages are wry child webviews in **one** WebView2 user-data folder, shared with the shell. They're isolated by WebView2 *profile names* (wry 0.57 `with_profile_name`), so all profiles share one browser, GPU and network process. The isolation check still passes: a cookie set in X 2 isn't visible in X 3.
+
+Same PC, back-to-back runs. All runs passed 10/10 checks.
+
+| State (working set, MB) | M0 shared | M0 separate | Electron 43 (1.3.14 engine) |
+|---|---|---|---|
+| Shell only | 350 | 350 | 312 |
+| 1 X page | **475** | 1132 | 862 |
+| 3 X pages | **1488** | 2471 | 1604 (run 1: 1969) |
+| 2 X + 1 Discord | **1380** | 2545 | 1443 |
+| Everything closed | 525 | 368 | 646 |
+| Processes with 3 X pages | 14 | 31 | 12 |
+
+X login page load: about 3 s in shared mode. Discord: 7.6 s.
+
+**Result: with a shared browser, Tauri on Windows is now level with or slightly lighter than 1.3.14's engine.** It's about 5–10 % less with 3 pages, and about 45 % less with one page. Separate browsers per profile cost about 1 GB more for 3 pages, so the real app must use shared mode on Windows. The live-page budget is still the biggest saving: 1.3.14 keeps every profile loaded.
+
+Note: in shared mode the pages are created through wry directly, not Tauri's webview API. M1 keeps this split: Tauri for the shell, a small page-engine layer (`pages.rs`) for site pages. This also gives direct access to WebView2's request filter, which the account guard needs.
+
 ## Still open
 1. **X on WebKitGTK from a home connection:** run the AppImage on a Zorin PC, or in a Linux VM or WSL on this PC: `M0_AUTOTEST=1 M0_AUTOTEST_EXIT=1 ./Super.ARTIKA.M0_0.0.1_amd64.AppImage`. The report is written to `~/.local/share/com.artika.super.m0/m0-report.md`.
-2. **Shared WebView2 browser process for all profiles** (profile names), then measure again.
-3. **Signed-in use and smoothness on a real old PC.** This needs a person with test X/Discord accounts.
+2. **Signed-in use and smoothness on a real old PC.** This needs a person with test X/Discord accounts.
