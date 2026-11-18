@@ -5,7 +5,7 @@
 //! Needs Python 3. Without it the test is skipped, unless ARTIKA_CONTRACT_REQUIRED=1
 //! (set in CI), in which case it fails.
 
-use artika_api::{ApiError, Client, RegisterRequest};
+use artika_api::{AdminAction, ApiError, Client, RegisterRequest, UserAction};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -189,4 +189,107 @@ async fn device_approval_sign_in_workspace_and_logout() {
     let mut stranger = Client::new(&server.base).unwrap();
     stranger.set_device_token(Some("not-a-real-device-token".into()));
     assert!(matches!(stranger.login(APP_USER, APP_PASSWORD).await, Err(ApiError::Unauthorized { .. })));
+}
+
+/// What the admin and team screens do: users, profiles, assignments, Discord accounts,
+/// another user's workspace, and the hierarchy rules the server enforces.
+#[tokio::test]
+async fn team_and_admin_actions() {
+    let Some(server) = start_server() else { return };
+    let mut admin = Client::new(&server.base).unwrap();
+    wait_ready(&admin).await;
+    let device = admin.register(&register_request("")).await.unwrap();
+    approve(&server.base, &device.id, APP_USER).await;
+    let owner = admin.login(APP_USER, APP_PASSWORD).await.unwrap().user;
+
+    // Create a team lead under the owner and an employee under the team lead.
+    let lead_id = admin
+        .user_action(&UserAction::CreateUser { username: "contract-lead".into(), employee_name: "Lead One".into(), password: "lead-password-1".into(), role: "team_lead".into(), parent_id: Some(owner.id) })
+        .await
+        .unwrap()
+        .id
+        .expect("new user id");
+    let employee_id = admin
+        .user_action(&UserAction::CreateUser { username: "contract-employee".into(), employee_name: "Emp One".into(), password: "employee-password-1".into(), role: "employee".into(), parent_id: Some(lead_id) })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+
+    // The server's rules come back as plain messages.
+    let err = admin
+        .user_action(&UserAction::CreateUser { username: "x".into(), employee_name: String::new(), password: "short".into(), role: "employee".into(), parent_id: None })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApiError::Rejected { ref message } if message.contains("Username")), "{err:?}");
+    let err = admin
+        .user_action(&UserAction::CreateUser { username: "contract-bad-parent".into(), employee_name: String::new(), password: "password-1234".into(), role: "assistant_team_lead".into(), parent_id: Some(owner.id) })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApiError::Rejected { .. }) && !err.ends_session(), "{err:?}");
+
+    let users = admin.users().await.unwrap();
+    let employee = users.iter().find(|u| u.id == employee_id).expect("employee listed");
+    assert_eq!(employee.parent_id, Some(lead_id));
+    assert_eq!(employee.employee_name.as_deref(), Some("Emp One"));
+    assert!(!employee.maintenance);
+
+    // Profiles: create assigned to the employee, rename, re-assign, and a Discord account.
+    let profile_id = admin.admin_action(&AdminAction::Profile { id: None, name: "Contract X".into(), user_ids: vec![employee_id] }).await.unwrap().id.unwrap();
+    admin.admin_action(&AdminAction::Profile { id: Some(profile_id), name: "Contract X renamed".into(), user_ids: vec![] }).await.unwrap();
+    admin.admin_action(&AdminAction::Assign { profile_id, user_ids: vec![employee_id, lead_id] }).await.unwrap();
+    let discord_id = admin.admin_action(&AdminAction::DiscordAccount { user_id: employee_id, id: None, name: "Contract Discord".into() }).await.unwrap().id.unwrap();
+    admin.admin_action(&AdminAction::DiscordAccount { user_id: employee_id, id: Some(discord_id), name: "Contract Discord 2".into() }).await.unwrap();
+
+    let data = admin.admin_data().await.unwrap();
+    let profile = data.profiles.iter().find(|p| p.id == profile_id).unwrap();
+    assert_eq!(profile.name, "Contract X renamed");
+    assert_eq!(profile.user_ids, vec![lead_id, employee_id]);
+    assert!(data.discord_accounts.iter().any(|a| a.id == discord_id && a.name == "Contract Discord 2" && a.user_id == employee_id));
+    assert!(data.users.iter().any(|u| u.id == lead_id && u.role == "team_lead"));
+
+    // Another user's workspace, as their admin.
+    let workspace = admin.workspace(Some(employee_id)).await.unwrap();
+    assert_eq!(workspace.user_id, employee_id);
+    assert_eq!(workspace.actor_role, "super_admin");
+    assert_eq!(workspace.profiles.iter().map(|p| p.id).collect::<Vec<_>>(), vec![profile_id]);
+    assert_eq!(workspace.discord_accounts.len(), 1);
+
+    // Update, lock, reset password.
+    admin
+        .user_action(&UserAction::UpdateUser { user_id: employee_id, username: "contract-employee".into(), employee_name: "Emp Renamed".into(), role: "employee".into(), parent_id: Some(lead_id) })
+        .await
+        .unwrap();
+    admin.user_action(&UserAction::Maintenance { user_id: employee_id, locked: true }).await.unwrap();
+    admin.user_action(&UserAction::ResetPassword { user_id: employee_id, password: "employee-password-2".into(), current_password: None }).await.unwrap();
+    let employee = admin.users().await.unwrap().into_iter().find(|u| u.id == employee_id).unwrap();
+    assert!(employee.maintenance);
+    assert_eq!(employee.employee_name.as_deref(), Some("Emp Renamed"));
+    admin.user_action(&UserAction::Maintenance { user_id: employee_id, locked: false }).await.unwrap();
+
+    // The team lead sees only their own team, and is not an admin.
+    approve(&server.base, &device.id, "contract-lead").await;
+    let mut lead = Client::new(&server.base).unwrap();
+    lead.set_device_token(Some(device.token.clone()));
+    lead.login("contract-lead", "lead-password-1").await.unwrap();
+    let mut team: Vec<i64> = lead.users().await.unwrap().iter().map(|u| u.id).collect();
+    team.sort();
+    assert_eq!(team, vec![lead_id, employee_id]);
+    assert!(matches!(lead.admin_data().await, Err(ApiError::Forbidden { .. })));
+    assert!(matches!(lead.admin_action(&AdminAction::DeleteProfile { id: profile_id }).await, Err(ApiError::Forbidden { .. })));
+    assert_eq!(lead.workspace(Some(employee_id)).await.unwrap().profiles.len(), 1);
+    assert!(matches!(lead.workspace(Some(owner.id)).await, Err(ApiError::Forbidden { .. })));
+    let err = lead
+        .user_action(&UserAction::CreateUser { username: "contract-tl2".into(), employee_name: String::new(), password: "password-1234".into(), role: "team_lead".into(), parent_id: Some(lead_id) })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApiError::Rejected { .. }), "a team lead cannot create a team lead: {err:?}");
+
+    // Clean-up actions.
+    admin.admin_action(&AdminAction::DeleteDiscordAccount { user_id: employee_id, id: discord_id }).await.unwrap();
+    admin.admin_action(&AdminAction::DeleteProfile { id: profile_id }).await.unwrap();
+    admin.user_action(&UserAction::DeleteUser { user_id: employee_id }).await.unwrap();
+    let data = admin.admin_data().await.unwrap();
+    assert!(data.profiles.is_empty() && data.discord_accounts.is_empty());
+    assert!(!data.users.iter().any(|u| u.id == employee_id));
 }

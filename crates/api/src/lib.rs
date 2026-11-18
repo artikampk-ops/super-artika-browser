@@ -29,6 +29,9 @@ pub enum ApiError {
     Unauthorized { message: String },
     #[error("{message}")]
     Forbidden { message: String },
+    /// The server refused the request as invalid (HTTP 400), e.g. a failed admin action.
+    #[error("{message}")]
+    Rejected { message: String },
     #[error("too many attempts; wait and try again ({message})")]
     RateLimited { message: String },
     #[error("server error {status}: {message}")]
@@ -132,8 +135,109 @@ pub struct SessionBundle {
     pub device_id: Option<String>,
 }
 
+/// A person in the signed-in user's view: everyone for admins, otherwise the user and
+/// everyone who reports to them (`/api/app/users`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct DirectoryUser {
+    pub id: i64,
+    pub username: String,
+    #[serde(default)]
+    pub employee_name: Option<String>,
+    pub role: String,
+    #[serde(default)]
+    pub application_role: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<i64>,
+    /// Locked by a manager or admin (the server stores 0/1).
+    #[serde(default, deserialize_with = "int_flag")]
+    pub maintenance: bool,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct AdminProfile {
+    pub id: i64,
+    pub name: String,
+    #[serde(default)]
+    pub user_ids: Vec<i64>,
+}
+
+/// Everything the admin screens show (`/api/app/admin/data`, admins only).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct AdminData {
+    pub users: Vec<DirectoryUser>,
+    pub profiles: Vec<AdminProfile>,
+    pub discord_accounts: Vec<DiscordAccount>,
+}
+
+fn int_flag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Bool(b) => b,
+        serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        _ => false,
+    })
+}
+
+/// User changes a manager or admin may make (`/api/app/user-action`). The server checks
+/// the hierarchy rules; these are only the shapes it accepts. `set-hierarchy` (bulk
+/// import) is deliberately not offered.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum UserAction {
+    CreateUser { username: String, employee_name: String, password: String, role: String, parent_id: Option<i64> },
+    UpdateUser { user_id: i64, username: String, employee_name: String, role: String, parent_id: Option<i64> },
+    DeleteUser { user_id: i64 },
+    EmployeeName { user_id: i64, employee_name: String },
+    Maintenance { user_id: i64, locked: bool },
+    ResetPassword {
+        user_id: i64,
+        password: String,
+        #[serde(default)]
+        current_password: Option<String>,
+    },
+}
+
+/// Profile and Discord-account changes, admins only (`/api/app/admin/action`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum AdminAction {
+    /// Creates a profile (no `id`, assigned to `user_ids`) or renames one.
+    Profile {
+        #[serde(default)]
+        id: Option<i64>,
+        name: String,
+        #[serde(default)]
+        user_ids: Vec<i64>,
+    },
+    DeleteProfile { id: i64 },
+    /// Replaces the full list of users the profile is assigned to.
+    Assign { profile_id: i64, user_ids: Vec<i64> },
+    /// Adds (no `id`) or renames a Discord account of `user_id`.
+    DiscordAccount {
+        user_id: i64,
+        #[serde(default)]
+        id: Option<i64>,
+        name: String,
+    },
+    DeleteDiscordAccount { user_id: i64, id: i64 },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct ActionResult {
+    pub success: bool,
+    /// The new record's id, for creates.
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Health {
+
     pub ok: bool,
     #[serde(default)]
     pub revision: String,
@@ -214,6 +318,7 @@ impl Client {
             .unwrap_or_else(|| truncate(&text));
         Err(match status {
             401 => ApiError::Unauthorized { message },
+            400 => ApiError::Rejected { message },
             403 => ApiError::Forbidden { message },
             429 => ApiError::RateLimited { message },
             _ => ApiError::Server { status, message },
@@ -279,9 +384,40 @@ impl Client {
         }
         Self::send(self.app_auth(self.http.get(self.url(&path)?))?).await
     }
+
+    /// The people the signed-in user may see (and, for managers, manage).
+    pub async fn users(&self) -> Result<Vec<DirectoryUser>> {
+        #[derive(Deserialize)]
+        struct Users {
+            users: Vec<DirectoryUser>,
+        }
+        let list: Users = Self::send(self.app_auth(self.http.get(self.url("/api/app/users")?))?).await?;
+        Ok(list.users)
+    }
+
+    /// Users, profiles with their assignments, and Discord accounts. Admins only.
+    pub async fn admin_data(&self) -> Result<AdminData> {
+        Self::send(self.app_auth(self.http.get(self.url("/api/app/admin/data")?))?).await
+    }
+
+    pub async fn user_action(&self, action: &UserAction) -> Result<ActionResult> {
+        Self::checked(Self::send(self.app_auth(self.http.post(self.url("/api/app/user-action")?))?.json(action)).await)
+    }
+
+    pub async fn admin_action(&self, action: &AdminAction) -> Result<ActionResult> {
+        Self::checked(Self::send(self.app_auth(self.http.post(self.url("/api/app/admin/action")?))?.json(action)).await)
+    }
+
+    fn checked(result: Result<ActionResult>) -> Result<ActionResult> {
+        match result {
+            Ok(r) if !r.success => Err(ApiError::Rejected { message: r.message.unwrap_or_else(|| "The server refused the change".into()) }),
+            other => other,
+        }
+    }
 }
 
-fn truncate(text: &str) -> String {
+fn truncate(
+text: &str) -> String {
     let mut s: String = text.chars().take(200).collect();
     if text.chars().count() > 200 {
         s.push('…');
@@ -315,5 +451,24 @@ mod tests {
         assert!(ApiError::Network("x".into()).is_transient());
         assert!(ApiError::Server { status: 503, message: String::new() }.is_transient());
         assert!(!ApiError::Server { status: 400, message: String::new() }.is_transient());
+        assert!(!ApiError::Rejected { message: String::new() }.ends_session());
     }
+
+    #[test]
+    fn actions_use_the_server_names() {
+        let create = serde_json::to_value(UserAction::CreateUser { username: "u".into(), employee_name: "E".into(), password: "p".into(), role: "employee".into(), parent_id: Some(3) }).unwrap();
+        assert_eq!(create["action"], "create-user");
+        assert_eq!(create["parent_id"], 3);
+        let reset = serde_json::to_value(UserAction::ResetPassword { user_id: 4, password: "p".into(), current_password: None }).unwrap();
+        assert_eq!(reset["action"], "reset-password");
+        let profile = serde_json::to_value(AdminAction::Profile { id: None, name: "n".into(), user_ids: vec![1] }).unwrap();
+        assert_eq!(profile["action"], "profile");
+        assert!(profile["id"].is_null());
+        assert_eq!(serde_json::to_value(AdminAction::DeleteDiscordAccount { user_id: 1, id: 2 }).unwrap()["action"], "delete-discord-account");
+        // The UI sends the same shape; an unknown action is refused before it reaches the server.
+        assert!(serde_json::from_value::<UserAction>(serde_json::json!({ "action": "set-hierarchy", "users": [] })).is_err());
+        let user: DirectoryUser = serde_json::from_value(serde_json::json!({ "id": 1, "username": "a", "role": "employee", "maintenance": 1, "online": false })).unwrap();
+        assert!(user.maintenance);
+    }
+
 }

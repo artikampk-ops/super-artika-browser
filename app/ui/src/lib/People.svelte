@@ -1,0 +1,383 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { api, errorText, pageKey, type DirectoryUser, type PageKind, type SessionView, type Workspace } from './api';
+  import ConfirmDialog from './ConfirmDialog.svelte';
+  import Icon from './Icon.svelte';
+  import PersonForm from './PersonForm.svelte';
+  import TextDialog from './TextDialog.svelte';
+  import { byRank, canDelete, canEdit, canManage, displayName, isAdmin, outranks, roleLabel } from './roles';
+
+  // People: the directory (everyone for admins, else your own team) and one person's
+  // details, workspace and the actions you may take on them. Replaces 1.3.14's Directory,
+  // SearchBar, User Management, Team Dashboard and the per-user Profiles/Discord screens.
+  let { session, liveKeys, onOpen }: {
+    session: SessionView;
+    liveKeys: string[];
+    onOpen: (kind: PageKind, id: number, owner: DirectoryUser, workspace: Workspace) => void;
+  } = $props();
+
+  const me = $derived(session.user);
+  const admin = $derived(isAdmin(me.role));
+
+  let people = $state<DirectoryUser[]>([]);
+  let loaded = $state(false);
+  let query = $state('');
+  let expanded = $state<Record<number, boolean>>({});
+  let selectedId = $state<number | null>(null);
+  let workspace = $state<Workspace | null>(null);
+  let workspaceError = $state<string | null>(null);
+  let listError = $state<string | null>(null);
+  let note = $state<string | null>(null);
+
+  type Dialog =
+    | { kind: 'person'; editing: DirectoryUser | null }
+    | { kind: 'password'; target: DirectoryUser }
+    | { kind: 'confirm'; title: string; text: string; label: string; danger: boolean; run: () => Promise<void> }
+    | { kind: 'name'; title: string; label: string; value: string; submit: string; run: (v: string) => Promise<void> };
+  let dialog = $state<Dialog | null>(null);
+
+  const byId = $derived(new Map(people.map(p => [p.id, p])));
+  const selected = $derived(selectedId === null ? null : (byId.get(selectedId) ?? null));
+  const childrenOf = (id: number | null) => people.filter(p => (p.parent_id ?? null) === id || (id === null && p.parent_id != null && !byId.has(p.parent_id))).sort(byRank);
+  const roots = $derived(admin ? childrenOf(null) : people.filter(p => p.id === me.id));
+  const matches = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    return people
+      .filter(p => [p.username, p.employee_name ?? '', roleLabel(p.role), displayName(byId.get(p.parent_id ?? -1) ?? { username: '' })].some(v => v.toLowerCase().includes(q)))
+      .sort(byRank);
+  });
+  const stats = $derived({
+    total: people.length,
+    online: people.filter(p => p.online).length,
+    locked: people.filter(p => p.maintenance).length,
+  });
+
+  async function load() {
+    try {
+      people = await api.teamUsers();
+      listError = null;
+      if (!loaded) {
+        expanded = { [me.id]: true, ...Object.fromEntries(roots.map(r => [r.id, true])) };
+        loaded = true;
+      }
+    } catch (e) {
+      listError = errorText(e);
+    }
+  }
+
+  async function select(person: DirectoryUser) {
+    selectedId = person.id;
+    workspace = null;
+    workspaceError = null;
+    try {
+      const ws = person.id === me.id ? session.workspace : await api.userWorkspace(person.id);
+      if (selectedId === person.id) workspace = ws;
+    } catch (e) {
+      if (selectedId === person.id) workspaceError = errorText(e);
+    }
+  }
+
+  async function refreshSelected() {
+    if (selected) await select(selected);
+  }
+
+  function done(message: string) {
+    note = message;
+    dialog = null;
+    setTimeout(() => note === message && (note = null), 5000);
+  }
+
+  function reveal(id: number) {
+    let cur = byId.get(id);
+    while (cur?.parent_id != null) {
+      expanded[cur.parent_id] = true;
+      cur = byId.get(cur.parent_id);
+    }
+  }
+
+  // ---- actions on a person ----
+  function lock(p: DirectoryUser) {
+    dialog = {
+      kind: 'confirm',
+      title: p.maintenance ? `Unlock ${displayName(p)}?` : `Lock ${displayName(p)}?`,
+      text: p.maintenance ? 'They can sign in and use their workspace again.' : 'They are signed out everywhere at once and cannot sign in until you unlock them.',
+      label: p.maintenance ? 'Unlock' : 'Lock',
+      danger: !p.maintenance,
+      run: async () => {
+        await api.userAction({ action: 'maintenance', user_id: p.id, locked: !p.maintenance });
+        await load();
+        done(`${displayName(p)} was ${p.maintenance ? 'unlocked' : 'locked'}.`);
+      },
+    };
+  }
+
+  function remove(p: DirectoryUser) {
+    dialog = {
+      kind: 'confirm',
+      title: `Delete ${displayName(p)}?`,
+      text: `This deletes the account ${p.username}. People who report to them move up to their manager. This cannot be undone.`,
+      label: 'Delete',
+      danger: true,
+      run: async () => {
+        await api.userAction({ action: 'delete-user', user_id: p.id });
+        selectedId = null;
+        workspace = null;
+        await load();
+        done(`${displayName(p)} was deleted.`);
+      },
+    };
+  }
+
+  // ---- admin: profiles and Discord accounts of the selected person ----
+  function addProfile(p: DirectoryUser) {
+    dialog = {
+      kind: 'name', title: `New X profile for ${displayName(p)}`, label: 'Profile name', value: '', submit: 'Create',
+      run: async name => {
+        await api.adminAction({ action: 'profile', name, user_ids: [p.id] });
+        await refreshSelected();
+        done(`Profile “${name}” was created.`);
+      },
+    };
+  }
+
+  function renameProfile(id: number, current: string) {
+    dialog = {
+      kind: 'name', title: 'Rename X profile', label: 'Profile name', value: current, submit: 'Rename',
+      run: async name => {
+        await api.adminAction({ action: 'profile', id, name });
+        await refreshSelected();
+        done(`Profile renamed to “${name}”.`);
+      },
+    };
+  }
+
+  function unassignProfile(p: DirectoryUser, id: number, name: string) {
+    dialog = {
+      kind: 'confirm', title: `Remove “${name}” from ${displayName(p)}?`,
+      text: 'They lose access to this X profile and its saved session for them is deleted. The profile stays for everyone else.',
+      label: 'Remove', danger: true,
+      run: async () => {
+        const data = await api.adminData();
+        const profile = data.profiles.find(x => x.id === id);
+        if (!profile) throw new Error('This profile no longer exists.');
+        await api.adminAction({ action: 'assign', profile_id: id, user_ids: profile.user_ids.filter(u => u !== p.id) });
+        await refreshSelected();
+        done(`“${name}” was removed from ${displayName(p)}.`);
+      },
+    };
+  }
+
+  function discordName(p: DirectoryUser, id: number | null, current = '') {
+    dialog = {
+      kind: 'name', title: id ? 'Rename Discord account' : `Add a Discord account for ${displayName(p)}`, label: 'Discord account name', value: current, submit: id ? 'Rename' : 'Add',
+      run: async name => {
+        await api.adminAction({ action: 'discord-account', user_id: p.id, id, name });
+        await refreshSelected();
+        done(id ? 'Discord account renamed.' : `Discord account “${name}” was added.`);
+      },
+    };
+  }
+
+  function removeDiscord(p: DirectoryUser, id: number, name: string) {
+    dialog = {
+      kind: 'confirm', title: `Remove “${name}”?`,
+      text: `${displayName(p)} loses this Discord profile in ARTIKA. The Discord account itself is not deleted.`,
+      label: 'Remove', danger: true,
+      run: async () => {
+        await api.adminAction({ action: 'delete-discord-account', user_id: p.id, id });
+        await refreshSelected();
+        done(`“${name}” was removed.`);
+      },
+    };
+  }
+
+  onMount(() => {
+    void load().then(() => {
+      const first = people.find(p => p.id === me.id);
+      if (first && !admin) void select(first);
+    });
+    // Online dots: the server counts anyone seen in the last 75 s.
+    const timer = setInterval(load, 30_000);
+    return () => clearInterval(timer);
+  });
+</script>
+
+{#snippet node(p: DirectoryUser, depth: number)}
+  {@const kids = childrenOf(p.id)}
+  <div class="row" class:on={selectedId === p.id} style:padding-left="{8 + Math.min(depth, 4) * 16}px">
+    {#if kids.length}
+      <button class="twist" class:open={expanded[p.id]} onclick={() => (expanded[p.id] = !expanded[p.id])} aria-label={expanded[p.id] ? 'Collapse' : 'Expand'} aria-expanded={!!expanded[p.id]}><Icon name="chevron" size={14} /></button>
+    {:else}<span class="twist"></span>{/if}
+    <button class="who" onclick={() => select(p)} title={p.username}>
+      <span class="status-dot" class:on={p.online}></span>
+      <span class="nm">{displayName(p)}{#if p.id === me.id}<span class="muted"> (you)</span>{/if}</span>
+      {#if p.maintenance}<Icon name="lock" size={13} />{/if}
+      <span class="rl">{roleLabel(p.role)}</span>
+    </button>
+  </div>
+  {#if expanded[p.id]}{#each kids as k (k.id)}{@render node(k, depth + 1)}{/each}{/if}
+{/snippet}
+
+<section class="people">
+  <aside class="dir">
+    <div class="dir-head">
+      <h2>People</h2>
+      {#if canManage(me.role)}<button class="btn small primary" onclick={() => (dialog = { kind: 'person', editing: null })}><Icon name="plus" size={15} /> Add</button>{/if}
+    </div>
+    <div class="stats muted">{stats.total} {stats.total === 1 ? 'person' : 'people'} · <span class="status-dot on"></span> {stats.online} online{#if stats.locked} · {stats.locked} locked{/if}</div>
+    <label class="search-box"><Icon name="search" size={15} /><input placeholder="Search name, username or role" bind:value={query} /></label>
+    <div class="tree">
+      {#if listError}<div class="error">{listError}</div>{/if}
+      {#if !loaded && !listError}<p class="muted pad">Loading…</p>{/if}
+      {#if query.trim()}
+        {#each matches as p (p.id)}
+          <div class="row" class:on={selectedId === p.id}>
+            <button class="who" onclick={() => { reveal(p.id); select(p); }}>
+              <span class="status-dot" class:on={p.online}></span>
+              <span class="nm">{displayName(p)}</span>
+              <span class="rl">{roleLabel(p.role)}</span>
+            </button>
+          </div>
+        {:else}<p class="muted pad">No one matches.</p>{/each}
+      {:else}
+        {#each roots as r (r.id)}{@render node(r, 0)}{/each}
+      {/if}
+    </div>
+  </aside>
+
+  <div class="detail">
+    {#if note}<div class="ok-note" role="status">{note}</div>{/if}
+    {#if !selected}
+      <div class="empty">
+        <Icon name="users" size={34} />
+        <h3>Choose a person</h3>
+        <p class="muted">See their profiles, open their workspace{canManage(me.role) ? ', or manage their account' : ''}.</p>
+      </div>
+    {:else}
+      {@const p = selected}
+      {@const manager = byId.get(p.parent_id ?? -1)}
+      <header class="card head">
+        <div class="avatar">{displayName(p).slice(0, 1).toUpperCase()}</div>
+        <div class="id">
+          <h2>{displayName(p)}</h2>
+          <div class="meta">
+            <span class="muted">{p.username}</span>
+            <span class="chip accent">{roleLabel(p.role)}</span>
+            <span class="chip" class:ok={p.online}>{p.online ? 'Online' : 'Offline'}</span>
+            {#if p.maintenance}<span class="chip warn"><Icon name="lock" size={12} /> Locked</span>{/if}
+          </div>
+          {#if manager}<p class="muted small">Reports to {displayName(manager)} · {roleLabel(manager.role)}</p>{/if}
+        </div>
+        <div class="tools">
+          {#if canEdit(me, p)}<button class="btn small" onclick={() => (dialog = { kind: 'person', editing: p })}><Icon name="edit" size={15} /> Edit</button>{/if}
+          {#if outranks(me, p)}
+            <button class="btn small" onclick={() => (dialog = { kind: 'password', target: p })}><Icon name="key" size={15} /> Reset password</button>
+            {#if !isAdmin(p.role)}<button class="btn small" onclick={() => lock(p)}><Icon name={p.maintenance ? 'unlock' : 'lock'} size={15} /> {p.maintenance ? 'Unlock' : 'Lock'}</button>{/if}
+          {/if}
+          {#if canDelete(me, p)}<button class="btn small danger" onclick={() => remove(p)}><Icon name="trash" size={15} /> Delete</button>{/if}
+        </div>
+      </header>
+
+      <section class="card">
+        <div class="sec-head">
+          <h3>{p.id === me.id ? 'Your workspace' : 'Workspace'}</h3>
+          {#if admin}
+            <div class="tools">
+              <button class="btn small" onclick={() => addProfile(p)}><Icon name="plus" size={15} /> X profile</button>
+              <button class="btn small" onclick={() => discordName(p, null)}><Icon name="plus" size={15} /> Discord</button>
+            </div>
+          {/if}
+        </div>
+        {#if workspaceError}<div class="error">{workspaceError}</div>
+        {:else if !workspace}<p class="muted">Loading…</p>
+        {:else}
+          {@const ws = workspace}
+          {@const discord = ws.discord_accounts.length ? ws.discord_accounts : [{ id: 0, user_id: p.id, name: 'Discord' }]}
+          {#if ws.profiles.length === 0}<p class="muted small">No X profiles assigned{admin ? '' : ' — ask an admin'}.</p>{/if}
+          <ul class="items">
+            {#each ws.profiles as x (x.id)}
+              <li>
+                <span class="dot x"><Icon name="x" size={12} /></span>
+                <span class="nm">{x.name}</span>
+                {#if liveKeys.includes(pageKey(p.id, 'x', x.id))}<span class="chip accent">Open</span>{/if}
+                {#if admin}
+                  <button class="icon-btn" title="Rename" aria-label="Rename {x.name}" onclick={() => renameProfile(x.id, x.name)}><Icon name="edit" size={15} /></button>
+                  <button class="icon-btn" title="Remove from {displayName(p)}" aria-label="Remove {x.name}" onclick={() => unassignProfile(p, x.id, x.name)}><Icon name="trash" size={15} /></button>
+                {/if}
+                <button class="btn small" onclick={() => onOpen('x', x.id, p, ws)}><Icon name="open" size={14} /> Open</button>
+              </li>
+            {/each}
+            {#each discord as d (d.id)}
+              <li>
+                <span class="dot discord"><Icon name="discord" size={12} /></span>
+                <span class="nm">{d.name}</span>
+                {#if liveKeys.includes(pageKey(p.id, 'discord', d.id))}<span class="chip accent">Open</span>{/if}
+                {#if admin && d.id !== 0}
+                  <button class="icon-btn" title="Rename" aria-label="Rename {d.name}" onclick={() => discordName(p, d.id, d.name)}><Icon name="edit" size={15} /></button>
+                  <button class="icon-btn" title="Remove" aria-label="Remove {d.name}" onclick={() => removeDiscord(p, d.id, d.name)}><Icon name="trash" size={15} /></button>
+                {/if}
+                <button class="btn small" onclick={() => onOpen('discord', d.id, p, ws)}><Icon name="open" size={14} /> Open</button>
+              </li>
+            {/each}
+          </ul>
+          {#if p.id !== me.id}<p class="muted small">Pages you open here use {displayName(p)}’s own sign-ins, as on their PC.</p>{/if}
+        {/if}
+      </section>
+    {/if}
+  </div>
+</section>
+
+{#if dialog?.kind === 'person'}
+  <PersonForm actor={me} {people} editing={dialog.editing} onClose={() => (dialog = null)}
+    onDone={async (message, id) => { await load(); done(message); const p = id != null ? byId.get(id) : null; if (p) { reveal(p.id); void select(p); } }} />
+{:else if dialog?.kind === 'password'}
+  {@const target = dialog.target}
+  <TextDialog title="Reset password for {displayName(target)}" label="New password" type="password" min={8} max={256} submitLabel="Reset password"
+    hint="They are signed out on every other PC. Share the new password privately."
+    onClose={() => (dialog = null)}
+    onSubmit={async password => { await api.userAction({ action: 'reset-password', user_id: target.id, password }); done(`Password reset for ${displayName(target)}.`); }} />
+{:else if dialog?.kind === 'confirm'}
+  <ConfirmDialog title={dialog.title} text={dialog.text} confirmLabel={dialog.label} danger={dialog.danger} onConfirm={dialog.run} onClose={() => (dialog = null)} />
+{:else if dialog?.kind === 'name'}
+  <TextDialog title={dialog.title} label={dialog.label} value={dialog.value} submitLabel={dialog.submit} onSubmit={dialog.run} onClose={() => (dialog = null)} />
+{/if}
+
+<style>
+  .people { height: 100%; display: grid; grid-template-columns: 320px 1fr; min-height: 0; }
+  .dir { display: grid; grid-template-rows: auto auto auto 1fr; gap: 10px; padding: 22px 14px 12px 20px; border-right: 1px solid var(--line); min-height: 0; }
+  .dir-head { display: flex; align-items: center; justify-content: space-between; }
+  .dir-head h2 { font-size: 20px; }
+  .stats { font-size: 12px; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .tree { overflow: auto; min-height: 0; margin: 0 -6px; padding: 0 6px; }
+  .pad { padding: 8px; }
+  .row { display: flex; align-items: center; gap: 2px; border-radius: 9px; }
+  .row:hover { background: var(--hover); }
+  .row.on { background: var(--accent-soft); }
+  .twist { flex: none; width: 22px; height: 22px; display: grid; place-items: center; border: 0; background: none; color: var(--muted); padding: 0; transition: transform 0.12s; }
+  .twist.open { transform: rotate(90deg); }
+  .who { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 8px 0 4px; border: 0; background: none; text-align: left; color: var(--text); }
+  .row.on .who { color: var(--accent); }
+  .who .nm { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+  .who .rl { flex: none; font-size: 11px; color: var(--muted); }
+  .detail { overflow: auto; padding: 22px 26px; display: grid; align-content: start; gap: 14px; }
+  .empty { margin-top: 12vh; display: grid; justify-items: center; gap: 8px; text-align: center; color: var(--muted); }
+  .empty h3 { color: var(--text); }
+  .card { border: 1px solid var(--line); background: var(--card); border-radius: var(--radius); padding: 18px; box-shadow: var(--shadow); }
+  .head { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+  .avatar { flex: none; width: 52px; height: 52px; border-radius: 14px; display: grid; place-items: center; font: 700 22px var(--disp); color: var(--accent); background: var(--accent-soft); }
+  .id { flex: 1; min-width: 220px; display: grid; gap: 4px; }
+  .id h2 { font-size: 20px; }
+  .meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .small { font-size: 12px; margin: 0; }
+  .tools { display: flex; gap: 8px; flex-wrap: wrap; }
+  .sec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+  .sec-head h3 { font-size: 15px; }
+  .items { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 4px; }
+  .items li { display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 8px; border-radius: 10px; }
+  .items li:hover { background: var(--hover); }
+  .items .nm { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot { flex: none; width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center; color: #fff; }
+  .dot.x { background: #111; }
+  .dot.discord { background: #5865f2; }
+</style>

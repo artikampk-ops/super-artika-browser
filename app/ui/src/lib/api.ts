@@ -53,6 +53,53 @@ export interface LivePage {
   key: string;
   kind: PageKind;
   id: number;
+  /** Whose workspace the page belongs to. */
+  owner: number;
+}
+
+/** A person the signed-in user can see (everyone for admins, else their own team). */
+export interface DirectoryUser {
+  id: number;
+  username: string;
+  employee_name?: string | null;
+  role: Role;
+  application_role?: string | null;
+  parent_id?: number | null;
+  maintenance: boolean;
+  online: boolean;
+  created_at?: string | null;
+}
+
+export interface AdminProfile {
+  id: number;
+  name: string;
+  user_ids: number[];
+}
+
+export interface AdminData {
+  users: DirectoryUser[];
+  profiles: AdminProfile[];
+  discord_accounts: DiscordAccount[];
+}
+
+export type UserAction =
+  | { action: 'create-user'; username: string; employee_name: string; password: string; role: string; parent_id: number | null }
+  | { action: 'update-user'; user_id: number; username: string; employee_name: string; role: string; parent_id: number | null }
+  | { action: 'delete-user'; user_id: number }
+  | { action: 'maintenance'; user_id: number; locked: boolean }
+  | { action: 'reset-password'; user_id: number; password: string; current_password?: string | null };
+
+export type AdminAction =
+  | { action: 'profile'; id?: number | null; name: string; user_ids?: number[] }
+  | { action: 'delete-profile'; id: number }
+  | { action: 'assign'; profile_id: number; user_ids: number[] }
+  | { action: 'discord-account'; user_id: number; id?: number | null; name: string }
+  | { action: 'delete-discord-account'; user_id: number; id: number };
+
+export interface ActionResult {
+  success: boolean;
+  id?: number | null;
+  message?: string | null;
 }
 
 export interface PagesView {
@@ -68,8 +115,13 @@ export const api = {
   logout: () => invoke<void>('logout'),
   setPageBounds: (x: number, y: number, width: number, height: number) => invoke<void>('set_page_bounds', { x, y, width, height }),
   showHome: () => invoke<void>('show_home'),
-  openProfile: (kind: PageKind, id: number) => invoke<void>('open_profile', { kind, id }),
+  openProfile: (kind: PageKind, id: number, owner?: number) => invoke<void>('open_profile', { kind, id, owner: owner ?? null }),
   pageAction: (action: 'back' | 'forward' | 'reload') => invoke<void>('page_action', { action }),
+  teamUsers: () => invoke<DirectoryUser[]>('team_users'),
+  adminData: () => invoke<AdminData>('admin_data'),
+  userWorkspace: (userId: number) => invoke<Workspace>('user_workspace', { userId }),
+  userAction: (action: UserAction) => invoke<ActionResult>('user_action', { action }),
+  adminAction: (action: AdminAction) => invoke<ActionResult>('admin_action', { action }),
 };
 
 export const events = {

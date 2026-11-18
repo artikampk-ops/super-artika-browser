@@ -49,3 +49,18 @@ button { cursor: pointer; }
 .muted { color: var(--muted); }
 .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: var(--chrome); color: var(--muted); }
 .chip.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+
+.field select, .field textarea { min-height: 44px; border-radius: 10px; border: 1px solid var(--line-2); background: var(--field); padding: 0 12px; font: inherit; color: inherit; }
+.field select:focus { border-color: var(--accent-line); outline: none; box-shadow: 0 0 0 3px var(--accent-soft); }
+.field .hint { font-size: 12px; color: var(--muted); }
+.btn.small { height: 32px; padding: 0 12px; border-radius: 8px; font-size: 13px; }
+.btn.danger { color: var(--danger); }
+.btn.danger.solid { background: var(--danger); border-color: var(--danger); color: #fff; }
+.actions { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
+.ok-note { color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, transparent); border-radius: 10px; padding: 10px 12px; font-size: 13px; }
+.chip.ok { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
+.chip.accent { background: var(--accent-soft); color: var(--accent); }
+.status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--idle); flex: none; }
+.status-dot.on { background: var(--ok); }
+.search-box { display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 12px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--field); color: var(--muted); }
+.search-box input { border: 0; background: transparent; outline: none; flex: 1; min-width: 0; color: var(--text); }

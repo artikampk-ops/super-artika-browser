@@ -8,8 +8,10 @@
 
 mod auth;
 mod pages;
+mod team;
 
 use artika_api::{Client, User, Workspace};
+use std::collections::HashMap;
 use artika_store::Vault;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -40,6 +42,8 @@ struct LivePage {
     key: String,
     kind: String,
     id: i64,
+    /// Whose workspace the page belongs to (the signed-in user, or someone they manage).
+    owner: i64,
     #[serde(skip)]
     label: String,
 }
@@ -56,6 +60,9 @@ struct Pages {
 struct Session {
     device: Option<auth::DeviceRecord>,
     current: Option<SessionView>,
+    /// Workspaces of other users the signed-in user opened (admins and managers), by user id.
+    /// Their profiles may be opened only while they are listed here.
+    viewed: HashMap<i64, Workspace>,
 }
 
 struct AppState {
@@ -118,9 +125,68 @@ fn close_all_pages(app: &AppHandle) {
     emit_pages(app);
 }
 
+/// Closes the pages of `workspace`'s owner whose profile or Discord account is no longer
+/// assigned to them (the Discord default, id 0, always stays).
+fn prune_pages(app: &AppHandle, workspace: &Workspace) {
+    close_pages_where(app, |l| {
+        l.owner == workspace.user_id
+            && match l.kind.as_str() {
+                "x" => !workspace.profiles.iter().any(|x| x.id == l.id),
+                _ => l.id != 0 && !workspace.discord_accounts.iter().any(|a| a.id == l.id),
+            }
+    });
+}
+
+/// Closes every page of one owner (a deleted user).
+fn close_owner_pages(app: &AppHandle, owner: i64) {
+    close_pages_where(app, |l| l.owner == owner);
+}
+
+fn close_pages_where(app: &AppHandle, close: impl Fn(&LivePage) -> bool) {
+    let state = app.state::<AppState>();
+    let gone: Vec<LivePage> = {
+        let mut p = state.pages.lock().unwrap();
+        let (gone, kept): (Vec<_>, Vec<_>) = p.live.drain(..).partition(|l| close(l));
+        p.live = kept;
+        if p.active.as_ref().is_some_and(|k| gone.iter().any(|g| &g.key == k)) {
+            p.active = None;
+        }
+        gone
+    };
+    if gone.is_empty() {
+        return;
+    }
+    for page in gone {
+        pages::close(app, &page.label);
+    }
+    apply_layout(app);
+    emit_pages(app);
+}
+
+/// The signed-in user's own workspace changed (an admin action, or the 15-s check).
+fn workspace_changed(app: &AppHandle, workspace: Workspace) {
+    let state = app.state::<AppState>();
+    let view = {
+        let mut s = state.session.lock().unwrap();
+        let Some(current) = s.current.as_mut() else { return };
+        if current.workspace == workspace {
+            return;
+        }
+        current.workspace = workspace.clone();
+        current.clone()
+    };
+    prune_pages(app, &workspace);
+    let _ = app.emit("session", view);
+}
+
 fn sign_out_locally(app: &AppHandle, reason: Option<&str>) {
     close_all_pages(app);
-    app.state::<AppState>().session.lock().unwrap().current = None;
+    {
+        let state = app.state::<AppState>();
+        let mut s = state.session.lock().unwrap();
+        s.current = None;
+        s.viewed.clear();
+    }
     if let Some(reason) = reason {
         let _ = app.emit("forced-logout", reason.to_string());
     }
@@ -184,25 +250,29 @@ fn show_home(app: AppHandle, state: State<'_, AppState>) {
     emit_pages(&app);
 }
 
-/// Opens an X profile (`kind` "x") or a Discord account (`kind` "discord", id 0 = default).
+/// Opens an X profile (`kind` "x") or a Discord account (`kind` "discord", id 0 = default)
+/// of the signed-in user, or of `owner` when an admin or manager opened that person's
+/// workspace. Each owner's profiles keep their own sign-in, as in 1.3.14.
 #[tauri::command]
-async fn open_profile(app: AppHandle, state: State<'_, AppState>, kind: String, id: i64) -> Result<(), String> {
-    let (user, allowed) = {
+async fn open_profile(app: AppHandle, state: State<'_, AppState>, kind: String, id: i64, owner: Option<i64>) -> Result<(), String> {
+    let (user, owner, allowed) = {
         let s = state.session.lock().unwrap();
         let view = s.current.as_ref().ok_or("Not signed in")?;
-        let allowed = match kind.as_str() {
-            "x" => view.workspace.profiles.iter().any(|p| p.id == id),
-            "discord" => id == 0 || view.workspace.discord_accounts.iter().any(|a| a.id == id),
+        let owner = owner.unwrap_or(view.user.id);
+        let workspace = if owner == view.user.id { Some(&view.workspace) } else { s.viewed.get(&owner) };
+        let allowed = workspace.is_some_and(|w| match kind.as_str() {
+            "x" => w.profiles.iter().any(|p| p.id == id),
+            "discord" => id == 0 || w.discord_accounts.iter().any(|a| a.id == id),
             _ => false,
-        };
-        (view.user.clone(), allowed)
+        });
+        (view.user.clone(), owner, allowed)
     };
     if !allowed {
-        return Err("This profile is not assigned to you".into());
+        return Err("This profile is not assigned to this workspace".into());
     }
     let key = match kind.as_str() {
-        "x" => format!("x-u{}-p{id}", user.id),
-        _ => format!("d-u{}-a{id}", user.id),
+        "x" => format!("x-u{owner}-p{id}"),
+        _ => format!("d-u{owner}-a{id}"),
     };
     let (evict, create) = {
         let mut p = state.pages.lock().unwrap();
@@ -217,7 +287,7 @@ async fn open_profile(app: AppHandle, state: State<'_, AppState>, kind: String, 
                 evict.push(p.live.remove(0));
             }
             p.counter += 1;
-            let page = LivePage { key: key.clone(), kind: kind.clone(), id, label: format!("page-{}", p.counter) };
+            let page = LivePage { key: key.clone(), kind: kind.clone(), id, owner, label: format!("page-{}", p.counter) };
             p.live.push(page.clone());
             (evict, Some(page))
         }
@@ -299,10 +369,8 @@ fn start_maintenance_check(app: AppHandle) {
                     } else if workspace.actor_role != current.user.role {
                         sign_out_locally(&app, Some("Your access changed. Please sign in again."));
                         auth::logout(&mut *state.api.lock().await, &state.vault).await;
-                    } else if workspace != current.workspace {
-                        let view = SessionView { user: current.user.clone(), workspace };
-                        state.session.lock().unwrap().current = Some(view.clone());
-                        let _ = app.emit("session", view);
+                    } else {
+                        workspace_changed(&app, workspace);
                     }
                 }
                 Err(e) if e.ends_session() => {
@@ -348,7 +416,20 @@ fn main() {
             start_maintenance_check(app.handle().clone());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![startup, login, logout, set_page_bounds, show_home, open_profile, page_action])
+        .invoke_handler(tauri::generate_handler![
+            startup,
+            login,
+            logout,
+            set_page_bounds,
+            show_home,
+            open_profile,
+            page_action,
+            team::team_users,
+            team::admin_data,
+            team::user_workspace,
+            team::user_action,
+            team::admin_action
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Super ARTIKA");
 }
