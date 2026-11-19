@@ -4,6 +4,7 @@
   const paths: Record<string, string> = {
     home: 'M3 11.5 12 4l9 7.5M5.5 9.5V20h13V9.5',
     back: 'M15 18l-6-6 6-6',
+    chat: 'M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.4-4.9A8 8 0 1 1 21 12z',
     forward: 'M9 6l6 6-6 6',
     reload: 'M20 11a8 8 0 1 0-2.3 5.6M20 5v6h-6',
     logout: 'M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 16l-4-4 4-4M6 12h10',

@@ -11,7 +11,9 @@
   let logins = $state<SavedLogin[]>([]);
   let data = $state<AdminData | null>(null);
   let query = $state('');
-  let service = $state<'all' | PageKind>('all');
+  // X logins and Discord logins are kept apart, as two lists (1.3.14 had separate options).
+  let service = $state<PageKind>('x');
+  const counts = $derived({ x: logins.filter(l => l.service === 'x').length, discord: logins.filter(l => l.service === 'discord').length });
   let error = $state<string | null>(null);
   let note = $state<string | null>(null);
   let shown = $state<{ key: string; password: string } | null>(null);
@@ -43,7 +45,7 @@
     const out = new Map<string, SavedLogin[]>();
     const q = query.trim().toLowerCase();
     for (const l of logins) {
-      if (service !== 'all' && l.service !== service) continue;
+      if (l.service !== service) continue;
       const paths = owners(l).length ? owners(l).map(pathFor) : ['Unassigned'];
       for (const path of paths) {
         if (q && !`${profileName(l)} ${l.username} ${path}`.toLowerCase().includes(q)) continue;
@@ -88,14 +90,15 @@
     </div>
     <div class="tools">
       <label class="search-box"><Icon name="search" size={15} /><input placeholder="Search ID, login, person or team" bind:value={query} /></label>
-      <select class="pick" bind:value={service} aria-label="Service">
-        <option value="all">X and Discord</option><option value="x">X</option><option value="discord">Discord</option>
-      </select>
     </div>
   </header>
+  <div class="svc-tabs" role="tablist" aria-label="Service">
+    <button role="tab" class:on={service === 'x'} aria-selected={service === 'x'} onclick={() => (service = 'x')}><span class="dot x"><Icon name="x" size={11} /></span> X logins <span class="n">{counts.x}</span></button>
+    <button role="tab" class:on={service === 'discord'} aria-selected={service === 'discord'} onclick={() => (service = 'discord')}><span class="dot discord"><Icon name="discord" size={11} /></span> Discord logins <span class="n">{counts.discord}</span></button>
+  </div>
   {#if note}<div class="ok-note" role="status">{note}</div>{/if}
   {#if error}<div class="error">{error}</div>{/if}
-  {#if data && groups.length === 0}<p class="muted">{logins.length ? 'Nothing matches.' : 'No logins saved yet. Save one with the key button beside a profile in People.'}</p>{/if}
+  {#if data && groups.length === 0}<p class="muted">{counts[service] ? 'Nothing matches.' : `No ${service === 'x' ? 'X' : 'Discord'} logins saved yet. Save one with “Save ${service === 'x' ? 'X' : 'Discord'} login” beside a profile on a person’s page.`}</p>{/if}
   {#each groups as [path, items] (path)}
     <section class="group">
       <h3>{path}</h3>
@@ -125,6 +128,11 @@
 {/if}
 
 <style>
+  .svc-tabs { display: flex; gap: 6px; margin: 4px 0 12px; }
+  .svc-tabs button { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; border: 1px solid var(--line); border-radius: 9px; background: none; color: var(--text); font-weight: 600; }
+  .svc-tabs button.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
+  .svc-tabs .dot { width: 18px; height: 18px; }
+  .svc-tabs .n { font-size: 11px; color: var(--muted); }
   .logins { height: 100%; overflow: auto; padding: 26px 30px; display: grid; align-content: start; gap: 16px; }
   header { display: flex; align-items: end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
   header h2 { font-size: 22px; }

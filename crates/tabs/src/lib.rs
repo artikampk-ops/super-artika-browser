@@ -2,13 +2,20 @@
 //!
 //! Each tab belongs to one profile (an X profile or a Discord account of one workspace
 //! owner) and is either *live* (it has a webview, named by `label`) or *suspended* (only
-//! its address and title are kept; it reloads when shown). At most `budget` tabs are live;
-//! showing a suspended tab suspends the least recently used live ones. A suspended tab
-//! stays signed in because its profile's cookies and storage stay on disk.
+//! its address and title are kept; it reloads when shown). The budget counts *accounts*:
+//! the tabs of at most `budget` profiles are live, so switching between those is instant
+//! and keeps every page where it was. Opening one more profile suspends the tabs of the
+//! least recently used profile (they stay listed). Within a profile at most
+//! [`TABS_PER_ACCOUNT`] tabs stay live. A suspended tab stays signed in because its
+//! profile's cookies and storage stay on disk.
 //!
 //! This crate only decides; the app creates and closes the webviews it is told to.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Live tabs kept per profile; older ones in the same profile are suspended.
+pub const TABS_PER_ACCOUNT: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tab {
@@ -80,7 +87,7 @@ impl Tabs {
         self.budget
     }
 
-    /// Changes the number of live tabs allowed (e.g. lower when memory is short).
+    /// Changes the number of live profiles allowed (e.g. lower when memory is short).
     pub fn set_budget(&mut self, budget: usize) -> Changes {
         self.budget = budget.max(1);
         let mut changes = Changes::default();
@@ -116,6 +123,50 @@ impl Tabs {
             self.tabs.insert(at, tab);
         }
         (id, self.show(id))
+    }
+
+    /// Adds a tab right after tab `after` (a link opened "in a new tab") and loads it in
+    /// the background: the shown tab stays shown.
+    pub fn open_background(&mut self, after: u64, url: &str) -> (Option<u64>, Changes) {
+        let mut changes = Changes::default();
+        let Some(source) = self.get(after).cloned() else { return (None, changes) };
+        let id = self.add(&source.key, &source.kind, source.profile, source.owner, url, "");
+        let tab = self.tabs.pop().unwrap();
+        let at = self.tabs.iter().position(|t| t.id == after).map(|i| i + 1).unwrap_or(self.tabs.len());
+        self.tabs.insert(at, tab);
+        self.clock += 1;
+        let (clock, label) = (self.clock, format!("page-{}", self.next_label));
+        self.next_label += 1;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            // Just behind the source tab in recency, so it is not the first to be suspended.
+            tab.last_used = clock;
+            tab.label = Some(label.clone());
+        }
+        if let Some(src) = self.tabs.iter_mut().find(|t| t.id == after) {
+            if self.active == Some(after) {
+                self.clock += 1;
+                src.last_used = self.clock;
+            }
+        }
+        changes.create.push((id, label, url.to_string()));
+        self.enforce_budget(&mut changes);
+        (Some(id), changes)
+    }
+
+    /// Moves tab `id` next to tab `target` (before it, or after it when `after`), as a
+    /// tab dragged in the tab strip. Only within one profile.
+    pub fn move_tab(&mut self, id: u64, target: u64, after: bool) -> bool {
+        if id == target {
+            return false;
+        }
+        let (Some(from), Some(key)) = (self.tabs.iter().position(|t| t.id == id), self.get(target).map(|t| t.key.clone())) else { return false };
+        if self.tabs[from].key != key {
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        let at = self.tabs.iter().position(|t| t.id == target).map(|i| if after { i + 1 } else { i }).unwrap_or(self.tabs.len());
+        self.tabs.insert(at, tab);
+        true
     }
 
     /// Shows the profile: its most recently used tab, or a new tab at `home`.
@@ -224,21 +275,56 @@ impl Tabs {
         self.tabs.iter().filter(|t| t.live()).count()
     }
 
+    /// Profiles with live tabs, most recently used first.
+    pub fn live_profiles(&self) -> Vec<String> {
+        let mut recency: HashMap<&str, u64> = HashMap::new();
+        for t in self.tabs.iter().filter(|t| t.live()) {
+            let r = recency.entry(&t.key).or_default();
+            *r = (*r).max(t.last_used);
+        }
+        let mut keys: Vec<(&str, u64)> = recency.into_iter().collect();
+        keys.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        keys.into_iter().map(|(k, _)| k.to_string()).collect()
+    }
+
+    fn suspend_label(tab: &mut Tab, changes: &mut Changes) {
+        if let Some(label) = tab.label.take() {
+            // A webview created and suspended in the same step need not exist at all.
+            if let Some(pos) = changes.create.iter().position(|(_, l, _)| *l == label) {
+                changes.create.remove(pos);
+            } else {
+                changes.close.push(label);
+            }
+        }
+    }
+
     fn enforce_budget(&mut self, changes: &mut Changes) {
-        while self.live_count() > self.budget {
-            let victim = self
-                .tabs
-                .iter_mut()
-                .filter(|t| t.live() && Some(t.id) != self.active)
-                .min_by_key(|t| t.last_used);
-            let Some(victim) = victim else { break };
-            if let Some(label) = victim.label.take() {
-                // A webview created and suspended in the same step need not exist at all.
-                if let Some(pos) = changes.create.iter().position(|(_, l, _)| *l == label) {
-                    changes.create.remove(pos);
-                } else {
-                    changes.close.push(label);
-                }
+        let active = self.active;
+        let active_key = self.active().map(|t| t.key.clone());
+        // Within a profile: its most recently used tabs (and the shown one) stay live.
+        let mut by_key: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+        for t in self.tabs.iter().filter(|t| t.live()) {
+            by_key.entry(t.key.clone()).or_default().push((t.last_used, t.id));
+        }
+        for (_, mut tabs) in by_key {
+            if tabs.len() <= TABS_PER_ACCOUNT {
+                continue;
+            }
+            tabs.sort_by(|a, b| b.cmp(a));
+            let keep: Vec<u64> = tabs.iter().take(TABS_PER_ACCOUNT).map(|(_, id)| *id).collect();
+            for t in self.tabs.iter_mut().filter(|t| t.live() && !keep.contains(&t.id) && Some(t.id) != active) {
+                Self::suspend_label(t, changes);
+            }
+        }
+        // Across profiles: the least recently used profile goes offline as a whole.
+        loop {
+            let live = self.live_profiles();
+            if live.len() <= self.budget {
+                break;
+            }
+            let Some(victim) = live.iter().rev().find(|k| Some(k.as_str()) != active_key.as_deref()).cloned() else { break };
+            for t in self.tabs.iter_mut().filter(|t| t.live() && t.key == victim) {
+                Self::suspend_label(t, changes);
             }
         }
     }
@@ -315,12 +401,12 @@ mod tests {
         let (b, _) = t.open("x-u1-p1", "x", 1, 1, "u2");
         let (other, _) = t.open_profile("x-u1-p2", "x", 2, 1, "u");
         t.show(b);
-        // a is suspended (budget 2: b and other live).
-        assert!(!t.get(a).unwrap().live());
+        // Two profiles fit the budget: every tab stays live.
+        assert!(t.get(a).unwrap().live());
         let ch = t.close(b);
         assert_eq!(t.active_id(), Some(a));
         assert_eq!(ch.close.len(), 1);
-        assert_eq!(ch.create.len(), 1, "a is resumed");
+        assert!(ch.create.is_empty(), "a was still live: shown as it was");
         let ch = t.close(a);
         assert_eq!(t.active_id(), None, "no tab of that profile left: Home");
         assert!(ch.create.is_empty());
@@ -365,5 +451,74 @@ mod tests {
         assert_eq!(ch.create.len(), 1);
         assert_eq!(ch.close.len(), 1);
         assert_eq!(live(&t), vec![b]);
+    }
+
+    #[test]
+    fn five_accounts_stay_live_and_the_least_recently_used_goes_offline() {
+        let mut t = Tabs::new(5);
+        let mut first_tabs = Vec::new();
+        let (a1, _) = t.open_profile("x-u1-p1", "x", 1, 1, "https://x.com/home");
+        first_tabs.push(a1);
+        let (a2, _) = t.open("x-u1-p1", "x", 1, 1, "https://x.com/i/chat");
+        first_tabs.push(a2);
+        for p in 2..=5 {
+            t.open_profile(&format!("x-u1-p{p}"), "x", p, 1, "https://x.com/home");
+        }
+        assert_eq!(t.live_profiles().len(), 5);
+        // Back to account 1: nothing is created or closed, its two tabs are as they were.
+        let ch = t.open_profile("x-u1-p1", "x", 1, 1, "https://x.com/home");
+        assert_eq!(ch.1, Changes::default());
+        assert_eq!(ch.0, a2);
+        // A 6th account: account 2 (least recently used) goes offline, its tab stays listed.
+        let (_, ch) = t.open_profile("x-u1-p6", "x", 6, 1, "https://x.com/home");
+        assert_eq!(ch.close.len(), 1);
+        assert!(t.all().iter().any(|tab| tab.key == "x-u1-p2" && !tab.live()));
+        assert!(first_tabs.iter().all(|id| t.get(*id).unwrap().live()));
+        assert_eq!(t.live_profiles().len(), 5);
+        assert_eq!(t.live_profiles()[0], "x-u1-p6");
+    }
+
+    #[test]
+    fn a_profile_keeps_at_most_four_live_tabs() {
+        let mut t = Tabs::new(5);
+        let (first, _) = t.open_profile("x-u1-p1", "x", 1, 1, "u0");
+        for i in 1..=4 {
+            t.open("x-u1-p1", "x", 1, 1, &format!("u{i}"));
+        }
+        assert_eq!(t.live_count(), TABS_PER_ACCOUNT);
+        assert!(!t.get(first).unwrap().live(), "the oldest tab of the profile is suspended");
+        assert_eq!(t.all().len(), 5, "and still listed");
+    }
+
+    #[test]
+    fn links_open_in_a_background_tab() {
+        let mut t = Tabs::new(5);
+        let (a, _) = t.open_profile("x-u1-p1", "x", 1, 1, "https://x.com/home");
+        let (b, _) = t.open("x-u1-p1", "x", 1, 1, "https://x.com/explore");
+        t.show(a);
+        let (c, ch) = t.open_background(a, "https://x.com/somebody");
+        let c = c.unwrap();
+        assert_eq!(t.active_id(), Some(a), "the shown tab stays shown");
+        assert_eq!(ch.create.len(), 1);
+        assert!(t.get(c).unwrap().live());
+        let order: Vec<u64> = t.all().iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![a, c, b], "right after the tab it came from");
+    }
+
+    #[test]
+    fn tabs_can_be_reordered_within_a_profile() {
+        let mut t = Tabs::new(5);
+        let (a, _) = t.open_profile("x-u1-p1", "x", 1, 1, "u");
+        let (b, _) = t.open("x-u1-p1", "x", 1, 1, "u");
+        let (c, _) = t.open("x-u1-p1", "x", 1, 1, "u");
+        let (other, _) = t.open_profile("x-u1-p2", "x", 2, 1, "u");
+        let order = |t: &Tabs| t.all().iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(order(&t), vec![a, b, c, other]);
+        assert!(t.move_tab(c, a, false));
+        assert_eq!(order(&t), vec![c, a, b, other]);
+        assert!(t.move_tab(c, b, true));
+        assert_eq!(order(&t), vec![a, b, c, other]);
+        assert!(!t.move_tab(a, other, false), "not across profiles");
+        assert!(!t.move_tab(a, a, true));
     }
 }

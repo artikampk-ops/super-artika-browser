@@ -102,3 +102,120 @@ fn forget(app: &AppHandle, state: &State<'_, AppState>, user_id: i64) {
     state.session.lock().unwrap().viewed.remove(&user_id);
     close_owner_pages(app, user_id);
 }
+
+// ---------------- managers' teams and search ----------------
+
+/// Sales heads, team leads and assistant team leads: they receive the sign-ins sent for
+/// their whole branch, and search it.
+pub fn is_manager(role: &str) -> bool {
+    matches!(role, "sales_head" | "team_lead" | "assistant_team_lead")
+}
+
+/// The signed-in manager's branch and each member's workspace (the server lists only the
+/// branch, and refuses workspaces outside it).
+pub async fn fetch_team(api: &Client, me: i64) -> Result<(Vec<DirectoryUser>, Vec<(i64, Workspace)>), ApiError> {
+    let users: Vec<DirectoryUser> = api.users().await?.into_iter().filter(|u| u.id != me).collect();
+    let mut workspaces = Vec::with_capacity(users.len());
+    for user in &users {
+        match api.workspace(Some(user.id)).await {
+            Ok(ws) => workspaces.push((user.id, ws)),
+            // A member who was just moved or deleted: leave them out this time.
+            Err(ApiError::Forbidden { .. }) | Err(ApiError::Rejected { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((users, workspaces))
+}
+
+/// Keeps a fetched team in the session (only if the same user is still signed in).
+pub fn store_team(state: &AppState, me: i64, users: Vec<DirectoryUser>, workspaces: Vec<(i64, Workspace)>) {
+    let mut s = state.session.lock().unwrap();
+    if s.current.as_ref().map(|c| c.user.id) != Some(me) {
+        return;
+    }
+    let members: std::collections::HashSet<i64> = users.iter().map(|u| u.id).collect();
+    s.viewed.retain(|id, _| members.contains(id));
+    for (id, ws) in workspaces {
+        s.viewed.insert(id, ws);
+    }
+    s.team = users;
+}
+
+/// One X profile or Discord account the signed-in user can reach, for the search bars.
+#[derive(Clone, serde::Serialize)]
+pub struct IndexEntry {
+    pub kind: String,
+    pub profile: i64,
+    pub name: String,
+    pub owner: i64,
+    pub owner_username: String,
+    pub owner_name: Option<String>,
+    pub owner_role: String,
+}
+
+fn entries_of(ws: &Workspace, owner: &DirectoryUser, out: &mut Vec<IndexEntry>) {
+    let entry = |kind: &str, profile: i64, name: &str| IndexEntry {
+        kind: kind.into(),
+        profile,
+        name: name.into(),
+        owner: owner.id,
+        owner_username: owner.username.clone(),
+        owner_name: owner.employee_name.clone(),
+        owner_role: owner.role.clone(),
+    };
+    out.extend(ws.profiles.iter().map(|p| entry("x", p.id, &p.name)));
+    if ws.discord_accounts.is_empty() {
+        out.push(entry("discord", 0, "Discord"));
+    } else {
+        out.extend(ws.discord_accounts.iter().map(|a| entry("discord", a.id, &a.name)));
+    }
+}
+
+/// Every X profile and Discord account in the signed-in user's reach: their own; a
+/// manager's whole branch; everyone's for admins. The UI filters it as people type.
+#[tauri::command]
+pub async fn search_index(state: State<'_, AppState>) -> Result<Vec<IndexEntry>, String> {
+    let (me, role, own) = {
+        let s = state.session.lock().unwrap();
+        let c = s.current.as_ref().ok_or("Not signed in")?;
+        (c.user.clone(), c.user.role.clone(), c.workspace.clone())
+    };
+    let me_entry = DirectoryUser { id: me.id, username: me.username.clone(), employee_name: me.employee_name.clone(), role: role.clone(), application_role: None, parent_id: me.parent_id, maintenance: false, online: true, created_at: None };
+    let mut out = Vec::new();
+    entries_of(&own, &me_entry, &mut out);
+    if matches!(role.as_str(), "admin" | "super_admin") {
+        let data = client(&state).await.admin_data().await.map_err(describe)?;
+        let users: std::collections::HashMap<i64, &DirectoryUser> = data.users.iter().map(|u| (u.id, u)).collect();
+        for p in &data.profiles {
+            for uid in &p.user_ids {
+                if let (Some(u), true) = (users.get(uid), *uid != me.id) {
+                    out.push(IndexEntry { kind: "x".into(), profile: p.id, name: p.name.clone(), owner: u.id, owner_username: u.username.clone(), owner_name: u.employee_name.clone(), owner_role: u.role.clone() });
+                }
+            }
+        }
+        let mut with_accounts = std::collections::HashSet::new();
+        for a in &data.discord_accounts {
+            with_accounts.insert(a.user_id);
+            if let (Some(u), true) = (users.get(&a.user_id), a.user_id != me.id) {
+                out.push(IndexEntry { kind: "discord".into(), profile: a.id, name: a.name.clone(), owner: u.id, owner_username: u.username.clone(), owner_name: u.employee_name.clone(), owner_role: u.role.clone() });
+            }
+        }
+        for u in data.users.iter().filter(|u| u.id != me.id && !with_accounts.contains(&u.id)) {
+            out.push(IndexEntry { kind: "discord".into(), profile: 0, name: "Discord".into(), owner: u.id, owner_username: u.username.clone(), owner_name: u.employee_name.clone(), owner_role: u.role.clone() });
+        }
+    } else if is_manager(&role) {
+        let have_team = !state.session.lock().unwrap().team.is_empty();
+        if !have_team {
+            let api = client(&state).await;
+            let (users, workspaces) = fetch_team(&api, me.id).await.map_err(describe)?;
+            store_team(&state, me.id, users, workspaces);
+        }
+        let s = state.session.lock().unwrap();
+        for u in &s.team {
+            if let Some(ws) = s.viewed.get(&u.id) {
+                entries_of(ws, u, &mut out);
+            }
+        }
+    }
+    Ok(out)
+}

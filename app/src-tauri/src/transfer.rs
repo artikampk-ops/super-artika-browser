@@ -5,6 +5,9 @@
 //! - Receiving: every 15 s, for the signed-in user's own X profiles and Discord accounts,
 //!   fetch this device's encrypted session; when it is newer than the last one installed, decrypt it and install it in
 //!   that profile's own store. A failed install puts the previous sign-in back.
+//!   Managers (sales head, team lead, assistant team lead) also receive the sign-ins sent
+//!   for their whole branch (the server addresses every send to the owner's management
+//!   chain too), checked in turn, TEAM_PER_POLL per round, so they are ready to open.
 //! - Sending (admins): take the sign-in of a profile as stored on this PC, encrypt it for
 //!   every device the server lists, and upload it in batches of 100.
 //!
@@ -25,6 +28,10 @@ use url::Url;
 
 pub(crate) const KEY_RECORD: &str = "transfer-key";
 const POLL: Duration = Duration::from_secs(15);
+/// Team profiles checked per round (a branch of 150 profiles: every ~2 minutes).
+const TEAM_PER_POLL: usize = 20;
+/// How often a manager's team and their workspaces are fetched again.
+const TEAM_REFRESH: Duration = Duration::from_secs(5 * 60);
 const MAX_COOKIES: usize = 500;
 const DISCORD_CONTEXT: &str = "discord-profile-v2";
 pub(crate) const DISCORD_STORAGE_URL: &str = "https://discord.com/robots.txt";
@@ -160,7 +167,8 @@ pub(crate) fn with_profile_page<T>(app: &AppHandle, key: &str, url: &str, need_u
         }
         std::thread::sleep(Duration::from_millis(400));
     };
-    let result = if ready { work(&label) } else { Err("The profile's storage did not open in time.".into()) };
+    // "later: " = temporary; the receive loop tries again.
+    let result = if ready { work(&label) } else { Err("later: The profile's storage did not open in time.".into()) };
     pages::close(app, &label);
     result
 }
@@ -235,7 +243,7 @@ fn install_x(app: &AppHandle, key: &str, payload: XPayload) -> Result<bool, Stri
             if saved.iter().any(|c| c.name == "auth_token" && c.value == auth.value) {
                 Ok(())
             } else {
-                Err("The profile's cookie store did not keep the sign-in.".to_string())
+                Err("later: The profile's cookie store did not keep the sign-in.".to_string())
             }
         });
         if let Err(e) = installed {
@@ -325,16 +333,21 @@ fn targets(app: &AppHandle) -> Vec<Target> {
             out.push(Target { key, kind: kind.into(), profile, owner, name: name.into() });
         }
     };
-    // Only the user's own profiles. Team members' profiles opened here are an admin's
-    // working copy (the admin sends from them); installing sends there would overwrite a
-    // fresh sign-in with an older one.
-    let ws = &view.workspace;
-    for p in &ws.profiles {
-        add("x", p.id, ws.user_id, &p.name);
+    // The user's own profiles, and a manager's whole branch. Not for admins: team
+    // members' profiles opened by an admin are the admin's working copy (they send from
+    // them); installing sends there would overwrite a fresh sign-in with an older one.
+    let mut workspaces = vec![&view.workspace];
+    if crate::team::is_manager(&view.user.role) {
+        workspaces.extend(s.team.iter().filter_map(|u| s.viewed.get(&u.id)));
     }
-    let discord: Vec<(i64, String)> = if ws.discord_accounts.is_empty() { vec![(0, "Discord".into())] } else { ws.discord_accounts.iter().map(|a| (a.id, a.name.clone())).collect() };
-    for (id, name) in discord {
-        add("discord", id, ws.user_id, &name);
+    for ws in workspaces {
+        for p in &ws.profiles {
+            add("x", p.id, ws.user_id, &p.name);
+        }
+        let discord: Vec<(i64, String)> = if ws.discord_accounts.is_empty() { vec![(0, "Discord".into())] } else { ws.discord_accounts.iter().map(|a| (a.id, a.name.clone())).collect() };
+        for (id, name) in discord {
+            add("discord", id, ws.user_id, &name);
+        }
     }
     out
 }
@@ -343,14 +356,17 @@ pub fn start(app: AppHandle) {
     std::thread::spawn(move || {
         let mut registered_for: Option<String> = None;
         let mut retry_at: HashMap<String, (Instant, u32)> = HashMap::new();
+        let mut team_for: Option<(i64, Instant)> = None;
+        let mut team_cursor = 0usize;
         loop {
             std::thread::sleep(POLL);
             let state = app.state::<AppState>();
-            let (Some(me), Some(device)) = ({
+            let (Some((me, role)), Some(device)) = ({
                 let s = state.session.lock().unwrap();
-                (s.current.as_ref().map(|c| c.user.id), s.device.as_ref().map(|d| d.id.clone()))
+                (s.current.as_ref().map(|c| (c.user.id, c.user.role.clone())), s.device.as_ref().map(|d| d.id.clone()))
             }) else {
                 registered_for = None;
+                team_for = None;
                 continue;
             };
             let api = client(&app);
@@ -365,9 +381,28 @@ pub fn start(app: AppHandle) {
                     continue;
                 }
             }
+            // A manager's branch: fetched at sign-in, then every few minutes.
+            if crate::team::is_manager(&role) && team_for.is_none_or(|(who, at)| who != me || at.elapsed() >= TEAM_REFRESH) {
+                if let Ok((users, workspaces)) = block(crate::team::fetch_team(&api, me)) {
+                    crate::team::store_team(&state, me, users, workspaces);
+                    team_for = Some((me, Instant::now()));
+                }
+            }
             let mut synced: Synced = state.vault.get(&synced_record(me)).ok().flatten().unwrap_or_default();
             let mut dirty = false;
-            for target in targets(&app) {
+            // Own profiles every round; the team's in turn.
+            let (own, team): (Vec<Target>, Vec<Target>) = targets(&app).into_iter().partition(|t| t.owner == me);
+            let mut round = own;
+            if !team.is_empty() {
+                let n = team.len();
+                let start = team_cursor % n;
+                let take = TEAM_PER_POLL.min(n);
+                let mut team = team;
+                team.rotate_left(start);
+                round.extend(team.into_iter().take(take));
+                team_cursor = (start + take) % n;
+            }
+            for target in round {
                 if retry_at.get(&target.key).is_some_and(|(at, _)| Instant::now() < *at) {
                     continue;
                 }
@@ -532,7 +567,7 @@ pub struct BulkProgress {
 /// Sends every X profile and Discord account of `owner` that is signed in on this PC,
 /// reporting progress as "transfer-progress" events.
 #[tauri::command]
-pub async fn send_all_sessions(app: AppHandle, state: State<'_, AppState>, owner: i64, with_login: Option<bool>) -> Result<BulkProgress, String> {
+pub async fn send_all_sessions(app: AppHandle, state: State<'_, AppState>, owner: i64, with_login: Option<bool>, service: Option<String>) -> Result<BulkProgress, String> {
     let with_login = with_login.unwrap_or(false);
     let workspace = {
         let s = state.session.lock().unwrap();
@@ -543,6 +578,10 @@ pub async fn send_all_sessions(app: AppHandle, state: State<'_, AppState>, owner
     let mut jobs: Vec<(String, i64, String)> = workspace.profiles.iter().map(|p| ("x".to_string(), p.id, p.name.clone())).collect();
     let discord: Vec<(i64, String)> = if workspace.discord_accounts.is_empty() { vec![(0, "Discord".into())] } else { workspace.discord_accounts.iter().map(|a| (a.id, a.name.clone())).collect() };
     jobs.extend(discord.into_iter().map(|(id, name)| ("discord".to_string(), id, name)));
+    // "Send all X sessions" / "Send all Discord sessions" (as 1.3.14): one service only.
+    if let Some(service) = service.as_deref() {
+        jobs.retain(|(kind, _, _)| kind == service);
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let mut progress = BulkProgress { done: 0, total: jobs.len(), sent: 0, failed: Vec::new() };

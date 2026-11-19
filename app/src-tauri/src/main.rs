@@ -34,8 +34,18 @@ use url::Url;
 const INJECT: &str = include_str!("inject.js");
 /// 1.3.14's X mass-unfollow tool (paced queue + panel on your own Following list).
 const X_UNFOLLOW: [&str; 2] = [include_str!("x-unfollow/queue.js"), include_str!("x-unfollow/content.js")];
-/// How many tabs stay loaded; older ones are suspended (they stay signed in).
-const LIVE_PAGE_BUDGET: usize = 3;
+/// How many accounts (X profiles / Discord accounts) keep their tabs loaded; switching
+/// between them never reloads. Opening one more suspends the least recently used one's
+/// tabs (they stay listed and signed in). See artika_tabs.
+const LIVE_PAGE_BUDGET: usize = 5;
+const X_CHAT_JS: &str = r#"(() => {
+  if (location.origin !== 'https://x.com') return;
+  const link = document.querySelector('a[data-testid="AppTabBar_DirectMessage_Link"], nav a[href="/i/chat"], nav a[href="/messages"]');
+  if (link && link.offsetParent !== null) { link.click(); return; }
+  if (location.pathname.startsWith('/i/chat')) return;
+  history.pushState(history.state, '', '/i/chat');
+  dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+})()"#;
 const MAINTENANCE_CHECK: Duration = Duration::from_secs(15);
 /// Address and title changes are saved at most this often.
 const TAB_SAVE_INTERVAL: Duration = Duration::from_secs(3);
@@ -71,6 +81,10 @@ struct Session {
     /// Workspaces of other users the signed-in user opened (admins and managers), by user id.
     /// Their profiles may be opened only while they are listed here.
     viewed: HashMap<i64, Workspace>,
+    /// A manager's team (their whole branch, as the server lists it), refreshed every few
+    /// minutes; their workspaces are in `viewed`. Used to receive the team's sign-ins and
+    /// for search (team.rs).
+    team: Vec<artika_api::DirectoryUser>,
 }
 
 struct AppState {
@@ -252,8 +266,10 @@ fn page_events(app: AppHandle) -> pages::Events {
                 let state = app.state::<AppState>();
                 let changes = {
                     let mut p = state.pages.lock().unwrap();
+                    // "Open link in new tab", Ctrl+click, target=_blank: a new tab of the
+                    // same profile right after this one, loaded behind it (as in Chrome).
                     let Some(source) = p.tabs.by_label(&label).cloned() else { return };
-                    p.tabs.open(&source.key, &source.kind, source.profile, source.owner, url.as_str()).1
+                    p.tabs.open_background(source.id, url.as_str()).1
                 };
                 let _ = apply(&app, changes);
             });
@@ -412,6 +428,7 @@ fn sign_out_locally(app: &AppHandle, reason: Option<&str>) {
         let mut s = state.session.lock().unwrap();
         s.current = None;
         s.viewed.clear();
+        s.team.clear();
     }
     state.inbox.lock().unwrap().clear_all();
     let _ = app.emit("inbox", state.inbox.lock().unwrap().view());
@@ -531,6 +548,17 @@ async fn close_tab(app: AppHandle, state: State<'_, AppState>, id: u64) -> Resul
     apply(&app, changes)
 }
 
+/// A tab dragged in the tab strip: placed before (or after) another tab of its profile.
+#[tauri::command]
+async fn move_tab(app: AppHandle, state: State<'_, AppState>, id: u64, target: u64, after: bool) -> Result<(), String> {
+    let moved = state.pages.lock().unwrap().tabs.move_tab(id, target, after);
+    if moved {
+        emit_pages(&app);
+        save_tabs(&app, false);
+    }
+    Ok(())
+}
+
 /// A new tab in the shown tab's profile, at `url` or the profile's home page.
 #[tauri::command]
 async fn new_tab(app: AppHandle, url: Option<String>) -> Result<(), String> {
@@ -579,6 +607,9 @@ fn page_action(app: AppHandle, state: State<'_, AppState>, action: String) -> Re
         "back" => "history.back()",
         "forward" => "history.forward()",
         "reload" => "location.reload()",
+        // X's Chat, inside the page (no reload): X's own link when it is on screen, else
+        // the same in-page navigation X's router does.
+        "chat" => X_CHAT_JS,
         _ => return Err("Unknown action".into()),
     };
     pages::eval(&app, &label, js);
@@ -704,6 +735,7 @@ fn main() {
             open_profile,
             show_tab,
             close_tab,
+            move_tab,
             new_tab,
             cycle_tab,
             navigate,
@@ -730,6 +762,7 @@ fn main() {
             team::team_users,
             team::admin_data,
             team::user_workspace,
+            team::search_index,
             team::user_action,
             team::admin_action
         ])

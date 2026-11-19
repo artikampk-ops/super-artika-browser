@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { PageKind, SessionView } from './api';
+  import type { IndexEntry, PageKind, SessionView } from './api';
+  import IdSearch from './IdSearch.svelte';
   import { pageKey } from './api';
   import Icon from './Icon.svelte';
 
@@ -26,11 +27,8 @@
       <h1>{greeting}, {name}.</h1>
       <p class="muted">{session.workspace.profiles.length} X {session.workspace.profiles.length === 1 ? 'profile' : 'profiles'} · {discord.length} Discord</p>
     </div>
-    <label class="search">
-      <Icon name="search" size={16} />
-      <input placeholder="Find a profile" bind:value={query} />
-    </label>
   </header>
+  <div class="ids"><IdSearch me={session.user.id} {liveKeys} onOpen={(e: IndexEntry) => onOpen(e.kind, e.profile)} /></div>
 
   {#if cards.length === 0}
     <p class="empty muted">{query ? 'No profile matches.' : 'No profiles are assigned to you yet. Ask your admin.'}</p>
@@ -56,8 +54,7 @@
   header { display: flex; align-items: end; justify-content: space-between; gap: 20px; margin-bottom: 26px; }
   h1 { font-size: 26px; }
   header p { margin: 6px 0 0; }
-  .search { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 12px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--field); color: var(--muted); width: 260px; }
-  .search input { border: 0; background: transparent; outline: none; flex: 1; color: var(--text); }
+  .ids { margin: -12px 0 22px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
   .card { position: relative; display: flex; align-items: center; gap: 14px; text-align: left; padding: 16px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--card); box-shadow: var(--shadow); transition: box-shadow 0.15s, border-color 0.15s, transform 0.15s; }
   .card:hover { border-color: var(--accent-line); box-shadow: var(--shadow-h); transform: translateY(-1px); }

@@ -65,6 +65,17 @@ export interface TabView {
 }
 
 /** A person the signed-in user can see (everyone for admins, else their own team). */
+/** One X profile or Discord account for the ID search bars. */
+export interface IndexEntry {
+  kind: PageKind;
+  profile: number;
+  name: string;
+  owner: number;
+  owner_username: string;
+  owner_name: string | null;
+  owner_role: string;
+}
+
 export interface DirectoryUser {
   id: number;
   username: string;
@@ -163,9 +174,10 @@ export const api = {
   setPageBounds: (x: number, y: number, width: number, height: number) => invoke<void>('set_page_bounds', { x, y, width, height }),
   showHome: () => invoke<void>('show_home'),
   openProfile: (kind: PageKind, id: number, owner?: number) => invoke<void>('open_profile', { kind, id, owner: owner ?? null }),
-  pageAction: (action: 'back' | 'forward' | 'reload') => invoke<void>('page_action', { action }),
+  pageAction: (action: 'back' | 'forward' | 'reload' | 'chat') => invoke<void>('page_action', { action }),
   showTab: (id: number) => invoke<void>('show_tab', { id }),
   closeTab: (id: number) => invoke<void>('close_tab', { id }),
+  moveTab: (id: number, target: number, after: boolean) => invoke<void>('move_tab', { id, target, after }),
   newTab: (url?: string) => invoke<void>('new_tab', { url: url ?? null }),
   cycleTab: (forward: boolean) => invoke<void>('cycle_tab', { forward }),
   navigate: (address: string) => invoke<void>('navigate', { address }),
@@ -178,7 +190,7 @@ export const api = {
   /** Signs out, then clears caches and non-X/Discord cookies in every profile. */
   runBooster: () => invoke<{ profiles: number; failed: number; cookies_removed: number }>('run_booster'),
   reportActivity: () => invoke<void>('report_activity'),
-  sendAllSessions: (owner: number, withLogin = false) => invoke<TransferProgress>('send_all_sessions', { owner, withLogin }),
+  sendAllSessions: (owner: number, withLogin = false, service?: PageKind) => invoke<TransferProgress>('send_all_sessions', { owner, withLogin, service: service ?? null }),
   savedLogins: () => invoke<SavedLogin[]>('list_saved_logins'),
   revealSavedLogin: (service: PageKind, profile: number) => invoke<string>('reveal_saved_login', { service, profile }),
   saveLogin: (service: PageKind, profile: number, username: string, password: string) => invoke<void>('save_login', { service, profile, username, password }),
@@ -193,6 +205,8 @@ export const api = {
   teamUsers: () => invoke<DirectoryUser[]>('team_users'),
   adminData: () => invoke<AdminData>('admin_data'),
   userWorkspace: (userId: number) => invoke<Workspace>('user_workspace', { userId }),
+  /** Every X profile and Discord account the signed-in user can reach (own, branch, or all for admins). */
+  searchIndex: () => invoke<IndexEntry[]>('search_index'),
   userAction: (action: UserAction) => invoke<ActionResult>('user_action', { action }),
   adminAction: (action: AdminAction) => invoke<ActionResult>('admin_action', { action }),
 };

@@ -20,8 +20,12 @@ const STORAGE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 const STORAGE_TARGET: u64 = STORAGE_LIMIT / 10 * 9;
 /// Folders browsers rebuild on their own (HTTP, script and graphics caches, offline caches).
 const CACHE_FOLDERS: &[&str] = &["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache", "GrShaderCache", "ShaderCache", "WebKitCache", "CacheStorage"];
-const LOW_MEMORY: f64 = 0.15;
-const MEMORY_OK: f64 = 0.30;
+/// Below this share of free memory one account goes offline (never fewer than
+/// MIN_LIVE_ACCOUNTS); above MEMORY_OK they come back. Low enough that 5 accounts stay
+/// live on a 4 GB PC in normal use: unloading pages is what users see as "refreshing".
+const LOW_MEMORY: f64 = 0.08;
+const MEMORY_OK: f64 = 0.20;
+const MIN_LIVE_ACCOUNTS: usize = 2;
 
 static LAST_SHELL_INPUT: AtomicI64 = AtomicI64::new(0);
 static BOOSTING: AtomicBool = AtomicBool::new(false);
@@ -218,7 +222,7 @@ fn adjust_budget(app: &AppHandle) {
     let changes = {
         let mut p = state.pages.lock().unwrap();
         let budget = p.tabs.budget();
-        if free < LOW_MEMORY && budget > 1 {
+        if free < LOW_MEMORY && budget > MIN_LIVE_ACCOUNTS {
             Some(p.tabs.set_budget(budget - 1))
         } else if free > MEMORY_OK && budget < LIVE_PAGE_BUDGET {
             Some(p.tabs.set_budget(budget + 1))

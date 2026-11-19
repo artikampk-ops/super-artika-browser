@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, errorText, type DirectoryUser, type SessionView } from './api';
+  import { api, errorText, type DirectoryUser, type IndexEntry, type SessionView } from './api';
+  import IdSearch from './IdSearch.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
   import PersonForm from './PersonForm.svelte';
@@ -14,7 +15,7 @@
   //   Profiles / Saved Logins, with the Directory on the left;
   // - sale head, team leads, assistant team leads: their Team Dashboard — the Directory,
   //   where the arrow beside a name opens that person's workspace.
-  let { session, onOpenPerson }: { session: SessionView; onOpenPerson: (p: DirectoryUser) => void } = $props();
+  let { session, onOpenPerson, onOpenId, liveKeys = [] }: { session: SessionView; onOpenPerson: (p: DirectoryUser) => void; onOpenId: (e: IndexEntry) => void | Promise<void>; liveKeys?: string[] } = $props();
 
   const me = $derived(session.user);
   const admin = $derived(isAdmin(me.role));
@@ -162,6 +163,7 @@
       {/if}
     </div>
   </header>
+  <div class="ids"><IdSearch me={me.id} {liveKeys} onOpen={onOpenId} /></div>
 
   <div class="body">
     <aside class="directory">
@@ -256,6 +258,7 @@
 
 <style>
   .dash { height: 100%; display: grid; grid-template-rows: auto 1fr; min-height: 0; }
+  .ids { padding: 10px 24px; border-bottom: 1px solid var(--line); background: var(--side); }
   .top { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--side); }
   .who { display: flex; align-items: center; gap: 12px; }
   .who h2 { font-size: 20px; }

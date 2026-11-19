@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, errorText, events, pageKey, type DirectoryUser, type InboxView, type Notice, type UpdateReady, type PageKind, type PagesView, type SessionView, type Workspace as WorkspaceData } from './api';
+  import { api, errorText, events, pageKey, type DirectoryUser, type IndexEntry, type InboxView, type Notice, type UpdateReady, type PageKind, type PagesView, type SessionView, type Workspace as WorkspaceData } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Dashboard from './Dashboard.svelte';
   import Home from './Home.svelte';
@@ -49,6 +49,10 @@
   const showLogins = false;
   // A person's workspace opened from the dashboard (1.3.x "<name>'s profiles").
   let person = $state<DirectoryUser | null>(null);
+  // Tab strip drag and drop.
+  let dragging = $state<number | null>(null);
+  let dropOn = $state<number | null>(null);
+  let dropAfter = $state(false);
   const personEntries = $derived.by(() => {
     if (!person || person.id === me.id) return [];
     const ws = others[person.id]?.workspace;
@@ -66,6 +70,15 @@
     } catch (e) {
       error = errorText(e);
     }
+  }
+
+  /** A profile picked in the X/Discord ID search: own, or a team member's (whose
+   *  workspace is fetched first, so it can be opened and named in the sidebar). */
+  async function openId(e: IndexEntry) {
+    if (e.owner === me.id) return open(e.kind, e.profile);
+    const workspace = others[e.owner]?.workspace ?? (await api.userWorkspace(e.owner));
+    others[e.owner] = { name: e.owner_name || e.owner_username, workspace };
+    return open(e.kind, e.profile, e.owner);
   }
 
   function backToDashboard() {
@@ -241,7 +254,7 @@
           <span class="dot {entry.kind}"><Icon name={entry.kind === 'x' ? 'x' : 'discord'} size={12} /></span>
           <span class="label">{entry.name}</span>
           {#if inbox.counts[key]}<span class="count" title="Unread">{inbox.counts[key] > 99 ? '99+' : inbox.counts[key]}</span>{/if}
-          {#if opening === key}<span class="muted small">…</span>{:else if liveKeys.includes(key)}<span class="live" title="Loaded"></span>{/if}
+          {#if opening === key}<span class="muted small">…</span>{:else if liveKeys.includes(key)}<span class="live" title="Online: loaded, switching is instant"></span>{:else if openKeys.includes(key)}<span class="live off" title="Offline: its tabs are kept and reload when you open it"></span>{/if}
         </button>
       {/each}
       {#if person && personEntries.length}
@@ -251,7 +264,7 @@
           <button class="item" class:on={activeKey === key} onclick={() => person && open(entry.kind, entry.id, person.id)}>
             <span class="dot {entry.kind}"><Icon name={entry.kind === 'x' ? 'x' : 'discord'} size={12} /></span>
             <span class="label">{entry.name}</span>
-            {#if liveKeys.includes(key)}<span class="live" title="Loaded"></span>{/if}
+            {#if liveKeys.includes(key)}<span class="live" title="Online"></span>{:else if openKeys.includes(key)}<span class="live off" title="Offline: reloads when opened"></span>{/if}
           </button>
         {/each}
         <button class="item back-item" onclick={backToDashboard}><Icon name="back" size={15} /> Back to {isAdmin(me.role) ? 'Command Center' : 'team'}</button>
@@ -262,7 +275,7 @@
           <button class="item two" class:on={activeKey === t.key} onclick={() => open(t.kind, t.profile, t.owner)}>
             <span class="dot {t.kind}"><Icon name={t.kind === 'x' ? 'x' : 'discord'} size={12} /></span>
             <span class="label"><span>{t.name}</span><span class="muted small">{t.ownerName}</span></span>
-            {#if liveKeys.includes(t.key)}<span class="live" title="Loaded"></span>{/if}
+            {#if liveKeys.includes(t.key)}<span class="live" title="Online"></span>{:else}<span class="live off" title="Offline: reloads when opened"></span>{/if}
           </button>
         {/each}
       {/if}
@@ -283,7 +296,14 @@
         <span class="who-tab"><span class="dot {active.kind}"><Icon name={active.kind === 'x' ? 'x' : 'discord'} size={11} /></span>{active.name}{#if active.ownerName}<span class="chip accent">{active.ownerName}</span>{/if}</span>
         <div class="tabs" role="tablist">
           {#each strip as t (t.id)}
-            <div class="tab" class:on={t.id === pages.active} class:asleep={!t.live} role="tab" aria-selected={t.id === pages.active} title={t.url}>
+            <div class="tab" class:on={t.id === pages.active} class:asleep={!t.live} class:drop-before={dropOn === t.id && !dropAfter} class:drop-after={dropOn === t.id && dropAfter}
+              role="tab" tabindex="-1" aria-selected={t.id === pages.active} title={t.url} draggable="true"
+              ondragstart={e => { dragging = t.id; e.dataTransfer?.setData('text/plain', String(t.id)); if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'; }}
+              ondragover={e => { if (dragging == null || dragging === t.id) return; e.preventDefault(); const r = e.currentTarget.getBoundingClientRect(); dropOn = t.id; dropAfter = e.clientX > r.left + r.width / 2; }}
+              ondragleave={() => { if (dropOn === t.id) dropOn = null; }}
+              ondrop={e => { e.preventDefault(); const id = dragging; const after = dropAfter; dragging = null; dropOn = null; if (id != null && id !== t.id) void run(() => api.moveTab(id, t.id, after)); }}
+              ondragend={() => { dragging = null; dropOn = null; }}
+              onauxclick={e => { if (e.button === 1) { e.preventDefault(); void run(() => api.closeTab(t.id)); } }}>
               <button class="tab-main" onclick={() => run(() => api.showTab(t.id))}>{tabLabel(t)}</button>
               <button class="tab-x" onclick={() => run(() => api.closeTab(t.id))} aria-label="Close tab" title="Close tab (Ctrl+W)"><Icon name="close" size={12} /></button>
             </div>
@@ -298,6 +318,7 @@
       <button class="icon-btn" disabled={!activeTab} onclick={() => api.pageAction('back')} aria-label="Back"><Icon name="back" /></button>
       <button class="icon-btn" disabled={!activeTab} onclick={() => api.pageAction('forward')} aria-label="Forward"><Icon name="forward" /></button>
       <button class="icon-btn" disabled={!activeTab} onclick={() => api.pageAction('reload')} aria-label="Reload" title="Reload (F5)"><Icon name="reload" /></button>
+      {#if activeTab?.kind === 'x'}<button class="btn small chat-btn" onclick={() => api.pageAction('chat')} title="Open X Chat in this tab, without reloading"><Icon name="chat" size={15} /> Chat</button>{/if}
       <form class="address" onsubmit={go}>
         <input bind:this={address} value={addressText} disabled={!activeTab} placeholder={activeTab ? '' : 'Open a profile to browse'} spellcheck="false" aria-label="Address (Ctrl+L)"
           oninput={e => (typed = e.currentTarget.value)} onblur={() => (typed = null)} onkeydown={e => e.key === 'Escape' && (typed = null, address?.blur())} />
@@ -325,7 +346,7 @@
             <People {session} liveKeys={openKeys} onOpen={openForPerson} focus={person.id} onBack={backToDashboard} />
           {/key}
         {:else if dashboard}
-          <Dashboard {session} onOpenPerson={openPerson} />
+          <Dashboard {session} onOpenPerson={openPerson} onOpenId={openId} liveKeys={liveKeys} />
         {:else}
           <Home {session} liveKeys={openKeys} onOpen={open} />
         {/if}
@@ -358,6 +379,11 @@
   .dot.discord { background: #5865f2; }
   .back-item { color: var(--accent); }
   .live { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+  .live.off { background: transparent; box-shadow: inset 0 0 0 1.5px var(--idle, #b9b9c6); }
+  .tab[draggable='true'] { cursor: grab; }
+  .tab.drop-before { box-shadow: inset 3px 0 0 var(--accent); }
+  .tab.drop-after { box-shadow: inset -3px 0 0 var(--accent); }
+  .chat-btn { margin-left: 4px; }
   .count { flex: none; min-width: 20px; height: 18px; padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-size: 11px; font-weight: 700; display: grid; place-items: center; }
   .bell { position: relative; }
   .bell.on { color: var(--accent); background: var(--accent-soft); }
