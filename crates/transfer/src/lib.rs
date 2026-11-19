@@ -167,22 +167,15 @@ mod tests {
         let standard = device.public_pem().unwrap();
         let der = parse_public_key(&standard).unwrap().to_public_key_der().unwrap();
         // As ArtikaApi.java writes it: Base64.NO_WRAP between the PEM lines.
-        let android = format!("-----BEGIN PUBLIC KEY-----
-{}
------END PUBLIC KEY-----
-", B64.encode(der.as_bytes()));
+        let android = format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n", B64.encode(der.as_bytes()));
         assert!(RsaPublicKey::from_public_key_pem(&android).is_err(), "strict PEM parsing rejects it");
         let context = Context::x(1, 2, "artika-phone");
         let envelope = encrypt_for_device(&serde_json::json!({ "ok": true }), &android, &context).unwrap();
         let opened: serde_json::Value = device.decrypt(&envelope, &context).unwrap();
         assert_eq!(opened["ok"], true);
-        let crlf = standard.replace('
-', "
-");
+        let crlf = standard.replace('\n', "\r\n");
         assert!(parse_public_key(&crlf).is_ok());
-        assert!(parse_public_key("-----BEGIN PUBLIC KEY-----
-not base64!
------END PUBLIC KEY-----").is_err());
+        assert!(parse_public_key("-----BEGIN PUBLIC KEY-----\nnot base64!\n-----END PUBLIC KEY-----").is_err());
     }
 
     use super::*;
