@@ -483,14 +483,28 @@ fn send_blocking(app: &AppHandle, kind: &str, owner: i64, profile: i64, with_log
         payload["login"] = serde_json::to_value(login).map_err(|e| e.to_string())?;
     }
     let mut sent = 0;
+    // A device whose key cannot be used is left out (and named if nobody else could be
+    // reached); one bad key must not stop the sign-in reaching everyone else.
+    let mut skipped: Vec<String> = Vec::new();
     for batch in recipients.chunks(MAX_BUNDLES_PER_REQUEST) {
         let mut bundles = Vec::with_capacity(batch.len());
         for device in batch {
             let context = if kind == "x" { Context::x(owner, profile, &device.device_id) } else { Context::discord(owner, profile, &device.device_id) };
-            let envelope = encrypt_for_device(&payload, &device.public_key, &context).map_err(|e| e.to_string())?;
-            bundles.push(OutgoingBundle { device_id: device.device_id.clone(), envelope: serde_json::to_value(envelope).map_err(|e| e.to_string())? });
+            match encrypt_for_device(&payload, &device.public_key, &context) {
+                Ok(envelope) => bundles.push(OutgoingBundle { device_id: device.device_id.clone(), envelope: serde_json::to_value(envelope).map_err(|e| e.to_string())? }),
+                Err(e) => {
+                    eprintln!("Sign-in not sent to {}: {e}", device.device_id);
+                    skipped.push(device.device_id.clone());
+                }
+            }
+        }
+        if bundles.is_empty() {
+            continue;
         }
         sent += if kind == "x" { block(api.save_session_bundles(owner, profile, &bundles)) } else { block(api.save_discord_session_bundles(owner, profile, &bundles)) }.map_err(describe)?;
+    }
+    if sent == 0 && !skipped.is_empty() {
+        return Err(format!("No device could receive it: the encryption key of {} could not be used.", skipped.join(", ")));
     }
     Ok(sent)
 }
@@ -533,7 +547,10 @@ pub async fn send_all_sessions(app: AppHandle, state: State<'_, AppState>, owner
     std::thread::spawn(move || {
         let mut progress = BulkProgress { done: 0, total: jobs.len(), sent: 0, failed: Vec::new() };
         for (kind, profile, name) in jobs {
-            match send_blocking(&app, &kind, owner, profile, with_login) {
+            // "With saved logins" adds a login where one is saved; profiles without one
+            // (e.g. the default Discord account) still get their sign-in.
+            let login = with_login && crate::logins::source_login(&app, &kind, profile).is_ok();
+            match send_blocking(&app, &kind, owner, profile, login) {
                 Ok(n) => progress.sent += usize::from(n > 0),
                 Err(e) => progress.failed.push(format!("{name}: {e}")),
             }

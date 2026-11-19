@@ -123,9 +123,21 @@ impl DeviceKey {
     }
 }
 
+/// A device's SPKI public key as the server keeps it. ARTIKA 1.3.x (Node) writes standard
+/// PEM with 64-character lines; the Android app writes the whole key on one line, which
+/// strict PEM parsing rejects. Node accepts both, and so does this.
+pub fn parse_public_key(text: &str) -> Result<RsaPublicKey> {
+    if let Ok(key) = RsaPublicKey::from_public_key_pem(text) {
+        return Ok(key);
+    }
+    let body: String = text.lines().filter(|l| !l.trim_start().starts_with("-----")).flat_map(|l| l.chars()).filter(|c| !c.is_whitespace()).collect();
+    let der = B64.decode(body.as_bytes()).map_err(|e| TransferError::Key(format!("unreadable public key: {e}")))?;
+    RsaPublicKey::from_public_key_der(&der).map_err(|e| TransferError::Key(e.to_string()))
+}
+
 /// Encrypts `payload` (serialised as JSON) for one recipient device's SPKI PEM public key.
 pub fn encrypt_for_device<T: Serialize>(payload: &T, public_key_pem: &str, context: &Context) -> Result<Envelope> {
-    let public = RsaPublicKey::from_public_key_pem(public_key_pem).map_err(|e| TransferError::Key(e.to_string()))?;
+    let public = parse_public_key(public_key_pem)?;
     let plaintext = serde_json::to_vec(payload).map_err(|e| TransferError::Malformed(e.to_string()))?;
     let mut key = [0u8; 32];
     let mut nonce = [0u8; NONCE_LEN];
@@ -149,6 +161,30 @@ pub fn encrypt_for_device<T: Serialize>(payload: &T, public_key_pem: &str, conte
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_one_line_android_public_keys() {
+        let device = DeviceKey::generate().unwrap();
+        let standard = device.public_pem().unwrap();
+        let der = parse_public_key(&standard).unwrap().to_public_key_der().unwrap();
+        // As ArtikaApi.java writes it: Base64.NO_WRAP between the PEM lines.
+        let android = format!("-----BEGIN PUBLIC KEY-----
+{}
+-----END PUBLIC KEY-----
+", B64.encode(der.as_bytes()));
+        assert!(RsaPublicKey::from_public_key_pem(&android).is_err(), "strict PEM parsing rejects it");
+        let context = Context::x(1, 2, "artika-phone");
+        let envelope = encrypt_for_device(&serde_json::json!({ "ok": true }), &android, &context).unwrap();
+        let opened: serde_json::Value = device.decrypt(&envelope, &context).unwrap();
+        assert_eq!(opened["ok"], true);
+        let crlf = standard.replace('
+', "
+");
+        assert!(parse_public_key(&crlf).is_ok());
+        assert!(parse_public_key("-----BEGIN PUBLIC KEY-----
+not base64!
+-----END PUBLIC KEY-----").is_err());
+    }
+
     use super::*;
 
     #[test]
