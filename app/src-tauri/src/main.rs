@@ -427,6 +427,7 @@ fn sign_out_locally(app: &AppHandle, reason: Option<&str>) {
 
 fn signed_in(app: &AppHandle, view: &SessionView) {
     app.state::<AppState>().session.lock().unwrap().current = Some(view.clone());
+    logins::import_legacy_once(app, view.user.id, &view.user.role);
     restore_tabs(app, view);
 }
 

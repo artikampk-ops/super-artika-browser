@@ -177,14 +177,16 @@ mod protect {
     pub fn call_with(input: &[u8], protect: bool, entropy: &[u8]) -> Result<Vec<u8>> {
         let data_in = CRYPT_INTEGER_BLOB { cbData: input.len() as u32, pbData: input.as_ptr() as *mut u8 };
         let entropy = CRYPT_INTEGER_BLOB { cbData: entropy.len() as u32, pbData: entropy.as_ptr() as *mut u8 };
+        // No entropy at all (not an empty one) when none is given, as Chromium protects its key.
+        let entropy_ptr: *const CRYPT_INTEGER_BLOB = if entropy.cbData == 0 { std::ptr::null() } else { &entropy };
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
         // SAFETY: all pointers are valid for the duration of the call; the output buffer is
         // allocated by DPAPI and released with LocalFree below.
         let ok = unsafe {
             if protect {
-                CryptProtectData(&data_in, std::ptr::null(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+                CryptProtectData(&data_in, std::ptr::null(), entropy_ptr, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
             } else {
-                CryptUnprotectData(&data_in, std::ptr::null_mut(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+                CryptUnprotectData(&data_in, std::ptr::null_mut(), entropy_ptr, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
             }
         };
         if ok == 0 || out.pbData.is_null() {
