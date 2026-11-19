@@ -96,13 +96,34 @@
   const openKeys = $derived([...new Set(pages.tabs.map(t => t.key))]);
   const liveKeys = $derived([...new Set(pages.tabs.filter(t => t.live).map(t => t.key))]);
   const strip = $derived(activeTab ? pages.tabs.filter(t => t.key === activeTab.key) : []);
+  // Names of team profiles opened before (restored tabs, sign-ins received for the team):
+  // the search index knows every profile in reach.
+  let indexNames = $state<Map<string, { name: string; ownerName: string }>>(new Map());
+  async function loadIndexNames() {
+    try {
+      const entries = await api.searchIndex();
+      indexNames = new Map(entries.map(e => [pageKey(e.owner, e.kind, e.profile), { name: e.name, ownerName: e.owner_name || e.owner_username }]));
+    } catch {
+      /* names fall back to generic labels */
+    }
+  }
   const teamPages = $derived(
     [...new Map(pages.tabs.filter(t => t.owner !== me.id).map(t => [t.key, t])).values()].map(t => {
       const o = others[t.owner];
-      const name = t.kind === 'x' ? o?.workspace.profiles.find(x => x.id === t.profile)?.name : (o?.workspace.discord_accounts.find(a => a.id === t.profile)?.name ?? 'Discord');
-      return { ...t, name: name ?? 'Profile', ownerName: o?.name ?? `User ${t.owner}` };
+      const known = indexNames.get(t.key);
+      const name = t.kind === 'x' ? o?.workspace.profiles.find(x => x.id === t.profile)?.name : (o?.workspace.discord_accounts.find(a => a.id === t.profile)?.name ?? (t.profile === 0 ? 'Discord' : undefined));
+      return { ...t, name: name ?? known?.name ?? 'Profile', ownerName: o?.name ?? known?.ownerName ?? `User ${t.owner}` };
     }),
   );
+  // Look names up again when a team page shows up that is not named yet.
+  // (once per profile, so a page update never triggers another fetch)
+  const indexTried = new Set<string>();
+  $effect(() => {
+    const missing = pages.tabs.filter(t => t.owner !== me.id && !others[t.owner] && !indexNames.has(t.key) && !indexTried.has(t.key));
+    if (!missing.length) return;
+    missing.forEach(t => indexTried.add(t.key));
+    void loadIndexNames();
+  });
   const active = $derived.by(() => {
     if (!activeTab) return null;
     const own = entries.find(e => pageKey(me.id, e.kind, e.id) === activeTab.key);

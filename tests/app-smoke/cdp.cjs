@@ -1,6 +1,7 @@
 // Drives Super ARTIKA's webviews through the WebView2 DevTools port (test use only).
 //   node cdp.cjs list
 //   node cdp.cjs eval <urlPart> "<js expression>"
+//   node cdp.cjs evalall <urlPart> "<js expression>"   (every matching page: "<target id> <value>" lines)
 //   node cdp.cjs shot <urlPart> <file.png>
 //   node cdp.cjs login <username-env-key> <password-env-key>
 //   node cdp.cjs click "<button text>"   (first shell button whose text contains it)
@@ -48,6 +49,15 @@ const [cmd, a, b] = process.argv.slice(2);
 (async () => {
   if (cmd === 'list') console.log((await targets()).map(t => `${t.type} ${t.url} ${t.title}`).join('\n'));
   else if (cmd === 'eval') console.log(JSON.stringify(await evaluate(a, b)));
+  else if (cmd === 'evalall') {
+    for (const t of (await targets()).filter(t => t.type === 'page' && t.url.includes(a))) {
+      const ws = new WebSocket(t.webSocketDebuggerUrl);
+      await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; });
+      const r = await new Promise(ok => { ws.onmessage = m => ok(JSON.parse(m.data)); ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: b, returnByValue: true } })); });
+      ws.close();
+      console.log(t.id.slice(0, 8), JSON.stringify(r.result?.result?.value));
+    }
+  }
   else if (cmd === 'shot') console.log(await shot(a, b));
   else if (cmd === 'key') {
     const parts = b.split('+');

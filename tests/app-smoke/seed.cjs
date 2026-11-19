@@ -56,6 +56,18 @@ async function seed() {
     await call('POST', '/api/app/admin/action', { action: 'discord-account', user_id: lead.id, name: 'Discord Ops' }, app);
     save();
   }
+  // The team's own IDs, for the team lead's search and team sign-ins.
+  if (!state.teamProfiles) {
+    state.teamProfiles = [];
+    for (const [name, username] of [['X Member', 'local-member'], ['X Assist', 'local-atl']]) {
+      const u = users.find(x => x.username === username);
+      const { json } = await call('POST', '/api/app/admin/action', { action: 'profile', name, user_ids: [u.id] }, app);
+      state.teamProfiles.push({ id: json.id, name, user: u.id });
+    }
+    const member = users.find(x => x.username === 'local-member');
+    await call('POST', '/api/app/admin/action', { action: 'discord-account', user_id: member.id, name: 'Member Discord' }, app);
+    save();
+  }
   console.log(`seeded: owner ${owner.id}, team lead ${lead.id}, profiles ${state.profiles.map(p => p.id).join(',')}`);
 }
 

@@ -257,7 +257,7 @@
 {/if}
 
 <style>
-  .dash { height: 100%; display: grid; grid-template-rows: auto 1fr; min-height: 0; }
+  .dash { height: 100%; display: grid; grid-template-rows: auto auto 1fr; min-height: 0; }
   .ids { padding: 10px 24px; border-bottom: 1px solid var(--line); background: var(--side); }
   .top { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--side); }
   .who { display: flex; align-items: center; gap: 12px; }
