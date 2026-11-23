@@ -34,10 +34,10 @@ use url::Url;
 const INJECT: &str = include_str!("inject.js");
 /// 1.3.14's X mass-unfollow tool (paced queue + panel on your own Following list).
 const X_UNFOLLOW: [&str; 2] = [include_str!("x-unfollow/queue.js"), include_str!("x-unfollow/content.js")];
-/// How many accounts (X profiles / Discord accounts) keep their tabs loaded; switching
-/// between them never reloads. Opening one more suspends the least recently used one's
-/// tabs (they stay listed and signed in). See artika_tabs.
-const LIVE_PAGE_BUDGET: usize = 5;
+/// How many accounts (X profiles / Discord accounts) keep their tabs loaded. No limit for
+/// now (to see how many a PC handles): accounts are only taken offline by the low-memory
+/// guard (upkeep.rs), least recently used first. See artika_tabs.
+const LIVE_PAGE_BUDGET: usize = 10_000;
 const X_CHAT_JS: &str = r#"(() => {
   if (location.origin !== 'https://x.com') return;
   const link = document.querySelector('a[data-testid="AppTabBar_DirectMessage_Link"], nav a[href="/i/chat"], nav a[href="/messages"]');
@@ -236,18 +236,21 @@ fn create_page(app: &AppHandle, tab_id: u64, label: &str, url: &str) -> Result<(
 fn page_events(app: AppHandle) -> pages::Events {
     Arc::new(move |event| match event {
         pages::PageEvent::Changed { label, url, title } => {
-            let (changed, key) = {
+            let (changed, key, siblings) = {
                 let state = app.state::<AppState>();
                 let mut p = state.pages.lock().unwrap();
                 let changed = p.tabs.update(&label, url.as_deref(), title.as_deref());
-                (changed, p.tabs.by_label(&label).map(|t| t.key.clone()))
+                let key = p.tabs.by_label(&label).map(|t| t.key.clone());
+                // The account's other loaded tabs, for its unread count.
+                let siblings: Vec<String> = key.as_ref().map(|k| p.tabs.all().iter().filter(|t| &t.key == k).filter_map(|t| t.label.clone()).collect()).unwrap_or_default();
+                (changed, key, siblings)
             };
             if changed {
                 emit_pages(&app);
                 save_tabs(&app, false);
             }
             if let (Some(title), Some(key)) = (title, key) {
-                notify::title_changed(&app, &key, &title);
+                notify::title_changed(&app, &key, &label, &title, &siblings);
             }
         }
         pages::PageEvent::NewWindow { label, url } => {

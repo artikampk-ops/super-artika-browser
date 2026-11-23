@@ -6,7 +6,22 @@
 
   let { deviceId, version, notice = null, onSignedIn }: { deviceId: string | null; version: string; notice?: string | null; onSignedIn: (s: SessionView) => void } = $props();
 
-  let username = $state('');
+  // The last username that signed in on this PC is filled in again (never the password).
+  const REMEMBERED = 'artika.lastUsername';
+  function remembered(): string {
+    try {
+      return localStorage.getItem(REMEMBERED) ?? '';
+    } catch {
+      return '';
+    }
+  }
+  let username = $state(remembered());
+  let passwordInput = $state<HTMLInputElement | null>(null);
+  let usernameInput = $state<HTMLInputElement | null>(null);
+  $effect(() => {
+    // Straight to the password when the username is already there.
+    (username ? passwordInput : usernameInput)?.focus();
+  });
   let password = $state('');
   let showPassword = $state(false);
   let busy = $state(false);
@@ -23,6 +38,11 @@
     try {
       const session = await api.login(username, password);
       password = '';
+      try {
+        localStorage.setItem(REMEMBERED, username.trim());
+      } catch {
+        /* not remembered this time */
+      }
       onSignedIn(session);
     } catch (e) {
       error = errorText(e);
@@ -56,12 +76,12 @@
       {#if notice}<div class="error" role="status">{notice}</div>{/if}
       <div class="field">
         <label for="username">Username</label>
-        <input id="username" bind:value={username} autocapitalize="off" spellcheck="false" disabled={busy} />
+        <input id="username" bind:this={usernameInput} bind:value={username} autocomplete="username" autocapitalize="off" spellcheck="false" disabled={busy} />
       </div>
       <div class="field">
         <label for="password">Password</label>
         <div class="pw">
-          <input id="password" type={showPassword ? 'text' : 'password'} bind:value={password} disabled={busy} />
+          <input id="password" bind:this={passwordInput} type={showPassword ? 'text' : 'password'} bind:value={password} disabled={busy} />
           <button type="button" class="icon-btn" onclick={() => (showPassword = !showPassword)} aria-label={showPassword ? 'Hide password' : 'Show password'}>
             <Icon name={showPassword ? 'eyeOff' : 'eye'} />
           </button>

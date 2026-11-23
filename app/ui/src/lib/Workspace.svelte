@@ -37,6 +37,34 @@
   let content: HTMLElement | undefined = $state();
   let error = $state<string | null>(null);
   let opening = $state<string | null>(null);
+  // The left bar (as 1.3.x): while a page is shown it hides to a thin edge and slides out
+  // when the mouse touches the left edge; the menu button pins it open.
+  function loadPinned() {
+    try {
+      return localStorage.getItem('artika.sidebarPinned') === '1';
+    } catch {
+      return false;
+    }
+  }
+  let sidePinned = $state(loadPinned());
+  let sideHover = $state(false);
+  let sideTimer: ReturnType<typeof setTimeout> | undefined;
+  function setPinned(v: boolean) {
+    sidePinned = v;
+    try {
+      localStorage.setItem('artika.sidebarPinned', v ? '1' : '0');
+    } catch {
+      /* not remembered */
+    }
+  }
+  function sideEnter() {
+    clearTimeout(sideTimer);
+    sideHover = true;
+  }
+  function sideLeave() {
+    clearTimeout(sideTimer);
+    sideTimer = setTimeout(() => (sideHover = false), 250);
+  }
   /** Other people's workspaces opened from People, for naming their pages. */
   let others = $state<Record<number, { name: string; workspace: WorkspaceData }>>({});
 
@@ -199,6 +227,8 @@
   async function open(kind: PageKind, id: number, owner?: number) {
     const key = pageKey(owner ?? me.id, kind, id);
     error = null;
+    clearTimeout(sideTimer);
+    sideHover = false;
     opening = key;
     try {
       reportBounds();
@@ -258,8 +288,8 @@
   });
 </script>
 
-<div class="frame">
-  <nav class="side">
+<div class="frame" class:collapsed={!!pages.active && !sidePinned && !sideHover}>
+  <nav class="side" onmouseenter={sideEnter} onmouseleave={sideLeave}>
     <button class="brand" onclick={() => show('home')} title="Home (Ctrl+H)"><Logo height={24} /></button>
     <div class="nav">
       <button class="item" class:on={!pages.active && view === 'home'} onclick={backToDashboard}><Icon name={dashboard ? 'users' : 'home'} /> {dashboard ? 'Dashboard' : 'Home'}</button>
@@ -314,6 +344,7 @@
   <section class="main">
     <div class="strip">
       {#if active}
+        <button class="icon-btn pin" class:on={sidePinned} onclick={() => setPinned(!sidePinned)} aria-label={sidePinned ? 'Unpin the left bar' : 'Pin the left bar open'} title={sidePinned ? 'Unpin the left bar (it then opens when the mouse touches the left edge)' : 'Keep the left bar open'}><Icon name={sidePinned ? 'pin' : 'menu'} size={16} /></button>
         <span class="who-tab"><span class="dot {active.kind}"><Icon name={active.kind === 'x' ? 'x' : 'discord'} size={11} /></span>{active.name}{#if active.ownerName}<span class="chip accent">{active.ownerName}</span>{/if}</span>
         <div class="tabs" role="tablist">
           {#each strip as t (t.id)}
@@ -384,6 +415,11 @@
 
 <style>
   .frame { display: grid; grid-template-columns: 248px 1fr; height: 100%; }
+  .frame.collapsed { grid-template-columns: 10px 1fr; }
+  .frame.collapsed .side { padding: 0; overflow: hidden; background: var(--side); border-right: 2px solid var(--accent-line); cursor: e-resize; }
+  .frame.collapsed .side > * { visibility: hidden; }
+  .pin { flex: none; align-self: center; width: 30px; height: 30px; }
+  .pin.on { color: var(--accent); }
   .side { display: grid; grid-template-rows: auto auto 1fr auto; gap: 4px; padding: 14px 10px; background: var(--side); border-right: 1px solid var(--line); min-height: 0; }
   .brand { border: 0; background: none; padding: 6px 10px 14px; text-align: left; }
   .nav { display: grid; gap: 2px; }

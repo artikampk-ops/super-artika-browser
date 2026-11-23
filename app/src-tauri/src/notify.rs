@@ -6,6 +6,10 @@
 //! - X profiles whose pages are suspended: X's unread count, checked every 90 s with the
 //!   cookies remembered from when the page was last loaded, so no page has to stay open.
 //!   One failed check stops checks for that profile until its page is loaded again.
+//!   X's badge API counts things the page does not show (message requests, items already
+//!   seen elsewhere), so its first answer after a profile goes offline is only a baseline:
+//!   a notice is added only when the count rises above X's own earlier answer. (Comparing
+//!   it with the page title made the same phantom notice come back every time.)
 //!
 //! The inbox holds at most 200 items per signed-in user and drops repeats within 15 s.
 
@@ -68,6 +72,10 @@ pub struct Inbox {
     counts: HashMap<String, u32>,
     remembered: HashMap<String, Remembered>,
     stopped: HashSet<String>,
+    /// X's badge count at the last background check, per offline profile.
+    baseline: HashMap<String, u32>,
+    /// The count in each loaded page's title, by webview label.
+    title_counts: HashMap<String, u32>,
 }
 
 pub fn now_ms() -> i64 {
@@ -103,6 +111,36 @@ impl Inbox {
         self.counts.insert(key.to_string(), count) != Some(count)
     }
 
+    /// Records one page's title count and sets the account's count from its loaded tabs.
+    pub fn title_count_for(&mut self, key: &str, label: &str, count: u32, siblings: &[String]) -> bool {
+        self.title_counts.insert(label.to_string(), count);
+        let best = siblings.iter().chain(std::iter::once(&label.to_string())).filter_map(|l| self.title_counts.get(l)).copied().max().unwrap_or(count);
+        self.set_count(key, best)
+    }
+
+    /// A background (badge API) count for an offline profile. Returns how many are new
+    /// since the last check, if any; the first check only sets the baseline.
+    pub fn background_count(&mut self, key: &str, count: u32) -> Option<u32> {
+        let before = self.baseline.insert(key.to_string(), count)?;
+        if count > before {
+            let more = count - before;
+            let shown = self.counts.get(key).copied().unwrap_or(0);
+            self.counts.insert(key.to_string(), shown.saturating_add(more));
+            Some(more)
+        } else {
+            if count == 0 {
+                // Read elsewhere (e.g. on the phone).
+                self.counts.insert(key.to_string(), 0);
+            }
+            None
+        }
+    }
+
+    /// A profile's page is loaded again: its title is the count from now on.
+    pub fn forget_baselines_except(&mut self, offline: impl Fn(&str) -> bool) {
+        self.baseline.retain(|k, _| offline(k));
+    }
+
     pub fn view(&self) -> InboxView {
         InboxView { items: self.items.iter().cloned().collect(), counts: self.counts.clone() }
     }
@@ -117,10 +155,11 @@ fn emit(app: &AppHandle) {
     let _ = app.emit("inbox", view);
 }
 
-/// A loaded page's title changed: take the unread count from it.
-pub fn title_changed(app: &AppHandle, key: &str, title: &str) {
-    let count = title_count(title).unwrap_or(0);
-    let changed = app.state::<AppState>().inbox.lock().unwrap().set_count(key, count);
+/// A loaded page's title changed: take the unread count from it. With several tabs of one
+/// account, the highest count among its loaded tabs (a tab whose page shows no count, e.g.
+/// a profile page or a settings page, must not clear it and make it flicker).
+pub fn title_changed(app: &AppHandle, key: &str, label: &str, title: &str, siblings: &[String]) {
+    let changed = app.state::<AppState>().inbox.lock().unwrap().title_count_for(key, label, title_count(title).unwrap_or(0), siblings);
     if changed {
         emit(app);
     }
@@ -213,7 +252,8 @@ pub fn start(app: AppHandle) {
             if tick % BACKGROUND_TICKS == 0 {
                 let live: HashSet<String> = tabs.iter().map(|t| t.key.clone()).collect();
                 let jobs: Vec<(String, Remembered)> = {
-                    let inbox = state.inbox.lock().unwrap();
+                    let mut inbox = state.inbox.lock().unwrap();
+                    inbox.forget_baselines_except(|k| !live.contains(k));
                     inbox.remembered.iter().filter(|(k, r)| r.owner == me && !live.contains(*k) && !inbox.stopped.contains(*k)).map(|(k, r)| (k.clone(), r.clone())).collect()
                 };
                 for (key, remembered) in jobs {
@@ -223,13 +263,12 @@ pub fn start(app: AppHandle) {
                         let mut inbox = state.inbox.lock().unwrap();
                         match result {
                             Some(count) => {
-                                let before = inbox.counts.get(&key).copied().unwrap_or(0);
-                                if count > before {
-                                    let more = count - before;
+                                let shown = inbox.counts.get(&key).copied();
+                                if let Some(more) = inbox.background_count(&key, count) {
                                     let title = format!("{more} new on X");
                                     inbox.add(&key, &remembered.kind, remembered.profile, remembered.owner, &title, "Open the profile to see them.", now_ms());
                                 }
-                                changed = inbox.set_count(&key, count) || count > before;
+                                changed = inbox.counts.get(&key).copied() != shown;
                             }
                             None => {
                                 inbox.stopped.insert(key.clone());
@@ -310,6 +349,42 @@ mod tests {
         assert_eq!(title_count("(20+) Discord | #general"), Some(20));
         assert_eq!(title_count("Home / X"), None);
         assert_eq!(title_count("(beta) thing"), None);
+    }
+
+    #[test]
+    fn a_tab_without_a_count_does_not_clear_the_account_count() {
+        let mut inbox = Inbox::default();
+        let tabs = vec!["page-1".to_string(), "page-2".to_string()];
+        inbox.title_count_for("x-u1-p1", "page-1", 2, &tabs);
+        inbox.title_count_for("x-u1-p1", "page-2", 0, &tabs);
+        assert_eq!(inbox.view().counts["x-u1-p1"], 2);
+        inbox.title_count_for("x-u1-p1", "page-1", 0, &tabs);
+        assert_eq!(inbox.view().counts["x-u1-p1"], 0, "read: gone everywhere");
+        // page-1 closed: only page-2 counts.
+        inbox.title_count_for("x-u1-p1", "page-2", 1, &["page-2".to_string()]);
+        assert_eq!(inbox.view().counts["x-u1-p1"], 1);
+    }
+
+    #[test]
+    fn background_counts_only_notify_on_real_increases() {
+        let mut inbox = Inbox::default();
+        // The page showed no count; X's badge API says 2 (hidden message requests).
+        inbox.set_count("x-u1-p1", 0);
+        assert_eq!(inbox.background_count("x-u1-p1", 2), None, "first answer is a baseline");
+        assert_eq!(inbox.background_count("x-u1-p1", 2), None, "same count again: nothing");
+        assert_eq!(inbox.view().counts["x-u1-p1"], 0, "no phantom count beside the ID");
+        // Something really new arrives.
+        assert_eq!(inbox.background_count("x-u1-p1", 3), Some(1));
+        assert_eq!(inbox.view().counts["x-u1-p1"], 1);
+        // The user opens the profile (title clears it), it goes offline again.
+        inbox.set_count("x-u1-p1", 0);
+        inbox.forget_baselines_except(|_| false);
+        assert_eq!(inbox.background_count("x-u1-p1", 3), None, "the old count does not come back");
+        assert_eq!(inbox.view().counts["x-u1-p1"], 0);
+        // Read on the phone.
+        inbox.set_count("x-u1-p1", 1);
+        assert_eq!(inbox.background_count("x-u1-p1", 0), None);
+        assert_eq!(inbox.view().counts["x-u1-p1"], 0);
     }
 
     #[test]

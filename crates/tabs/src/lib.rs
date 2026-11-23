@@ -5,17 +5,14 @@
 //! its address and title are kept; it reloads when shown). The budget counts *accounts*:
 //! the tabs of at most `budget` profiles are live, so switching between those is instant
 //! and keeps every page where it was. Opening one more profile suspends the tabs of the
-//! least recently used profile (they stay listed). Within a profile at most
-//! [`TABS_PER_ACCOUNT`] tabs stay live. A suspended tab stays signed in because its
+//! least recently used profile (they stay listed). Every tab of a live profile stays live,
+//! so going back to a page never reloads it. A suspended tab stays signed in because its
 //! profile's cookies and storage stay on disk.
 //!
 //! This crate only decides; the app creates and closes the webviews it is told to.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-
-/// Live tabs kept per profile; older ones in the same profile are suspended.
-pub const TABS_PER_ACCOUNT: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tab {
@@ -36,6 +33,9 @@ pub struct Tab {
     /// Order of use (higher = more recent); kept when tabs are saved and restored.
     #[serde(default)]
     pub last_used: u64,
+    /// The tab a link was opened from ("open in new tab"); closing this tab goes back to it.
+    #[serde(skip)]
+    pub opener: Option<u64>,
 }
 
 impl Tab {
@@ -99,7 +99,7 @@ impl Tabs {
     pub fn add(&mut self, key: &str, kind: &str, profile: i64, owner: i64, url: &str, title: &str) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.tabs.push(Tab { id, key: key.into(), kind: kind.into(), profile, owner, url: url.into(), title: title.into(), label: None, last_used: 0 });
+        self.tabs.push(Tab { id, key: key.into(), kind: kind.into(), profile, owner, url: url.into(), title: title.into(), label: None, last_used: 0, opener: None });
         id
     }
 
@@ -141,6 +141,7 @@ impl Tabs {
             // Just behind the source tab in recency, so it is not the first to be suspended.
             tab.last_used = clock;
             tab.label = Some(label.clone());
+            tab.opener = Some(after);
         }
         if let Some(src) = self.tabs.iter_mut().find(|t| t.id == after) {
             if self.active == Some(after) {
@@ -212,7 +213,10 @@ impl Tabs {
         }
         if self.active == Some(id) {
             self.active = None;
-            let next = self.tabs.iter().filter(|t| t.key == tab.key).max_by_key(|t| (t.last_used, t.id)).map(|t| t.id);
+            // Back to the tab it was opened from (as Chrome does), else the profile's most
+            // recently used tab.
+            let opener = tab.opener.filter(|o| self.tabs.iter().any(|t| t.id == *o && t.key == tab.key));
+            let next = opener.or_else(|| self.tabs.iter().filter(|t| t.key == tab.key).max_by_key(|t| (t.last_used, t.id)).map(|t| t.id));
             if let Some(next) = next {
                 let more = self.show(next);
                 changes.create.extend(more.create);
@@ -299,23 +303,7 @@ impl Tabs {
     }
 
     fn enforce_budget(&mut self, changes: &mut Changes) {
-        let active = self.active;
         let active_key = self.active().map(|t| t.key.clone());
-        // Within a profile: its most recently used tabs (and the shown one) stay live.
-        let mut by_key: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
-        for t in self.tabs.iter().filter(|t| t.live()) {
-            by_key.entry(t.key.clone()).or_default().push((t.last_used, t.id));
-        }
-        for (_, mut tabs) in by_key {
-            if tabs.len() <= TABS_PER_ACCOUNT {
-                continue;
-            }
-            tabs.sort_by(|a, b| b.cmp(a));
-            let keep: Vec<u64> = tabs.iter().take(TABS_PER_ACCOUNT).map(|(_, id)| *id).collect();
-            for t in self.tabs.iter_mut().filter(|t| t.live() && !keep.contains(&t.id) && Some(t.id) != active) {
-                Self::suspend_label(t, changes);
-            }
-        }
         // Across profiles: the least recently used profile goes offline as a whole.
         loop {
             let live = self.live_profiles();
@@ -479,15 +467,26 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_keeps_at_most_four_live_tabs() {
+    fn closing_link_tabs_goes_back_to_the_post_without_reloading_it() {
         let mut t = Tabs::new(5);
-        let (first, _) = t.open_profile("x-u1-p1", "x", 1, 1, "u0");
-        for i in 1..=4 {
-            t.open("x-u1-p1", "x", 1, 1, &format!("u{i}"));
+        let (post, _) = t.open_profile("x-u1-p1", "x", 1, 1, "https://x.com/someone/status/1");
+        // Eight accounts opened from the comments, each in a background tab.
+        let opened: Vec<u64> = (0..8).map(|i| t.open_background(post, &format!("https://x.com/user{i}")).0.unwrap()).collect();
+        assert!(t.all().iter().all(|tab| tab.live()), "every tab of the account stays loaded");
+        // Look at each account, then close them one by one.
+        for id in &opened {
+            t.show(*id);
         }
-        assert_eq!(t.live_count(), TABS_PER_ACCOUNT);
-        assert!(!t.get(first).unwrap().live(), "the oldest tab of the profile is suspended");
-        assert_eq!(t.all().len(), 5, "and still listed");
+        for id in opened.iter().rev() {
+            let ch = t.close(*id);
+            assert!(ch.create.is_empty(), "nothing is reloaded");
+            assert_eq!(t.active_id(), Some(post), "back to the post");
+            assert!(t.get(post).unwrap().live());
+            // Show the next one again before closing it, as a user does.
+            if let Some(prev) = opened.iter().rev().skip_while(|x| *x != id).nth(1) {
+                t.show(*prev);
+            }
+        }
     }
 
     #[test]
