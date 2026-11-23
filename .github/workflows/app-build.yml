@@ -57,6 +57,11 @@ jobs:
       - name: Generate icons
         run: npm run icons
 
+      - name: App unit tests
+        # The app is outside the crate workspace, so check.yml does not run these
+        # (notifications, transfer, logins). The UI is built above, which the app needs.
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - name: Build bundles
         # Updates are signed (minisign) with the key whose public half is in tauri.conf.json.
         env:
