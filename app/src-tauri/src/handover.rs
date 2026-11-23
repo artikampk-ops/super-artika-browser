@@ -65,6 +65,7 @@ pub fn import_on_start(app: &AppHandle, vault: &Vault) -> Option<String> {
                     title: t.title.clone(),
                     label: None,
                     last_used: i as u64,
+                    opener: None,
                 })
                 .collect();
             if !tabs.is_empty() {
