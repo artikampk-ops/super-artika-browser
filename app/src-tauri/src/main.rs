@@ -498,10 +498,19 @@ async fn logout(app: AppHandle, state: State<'_, AppState>) -> Result<(), String
     Ok(())
 }
 
-/// The UI's content area, in CSS pixels; pages are placed there.
+/// The UI's content area, in the shell's CSS pixels, and the shell's devicePixelRatio; pages
+/// are placed there. CSS pixels equal window units only at 100% zoom: Windows' "Make text
+/// bigger" setting zooms the shell, so they are converted with the window's own scale.
 #[tauri::command]
-fn set_page_bounds(app: AppHandle, state: State<'_, AppState>, x: f64, y: f64, width: f64, height: f64) {
-    state.pages.lock().unwrap().bounds = Some((x, y, width, height));
+fn set_page_bounds(app: AppHandle, state: State<'_, AppState>, x: f64, y: f64, width: f64, height: f64, ratio: Option<f64>) {
+    let scale = app.get_window("main").and_then(|w| w.scale_factor().ok()).unwrap_or(1.0);
+    let zoom = match ratio {
+        Some(r) if r.is_finite() && r > 0.0 && scale > 0.0 => r / scale,
+        _ => 1.0,
+    };
+    // Rounding noise (1.0000001) must not move the page by a pixel.
+    let zoom = if (zoom - 1.0).abs() < 0.01 { 1.0 } else { zoom };
+    state.pages.lock().unwrap().bounds = Some((x * zoom, y * zoom, width * zoom, height * zoom));
     apply_layout(&app);
 }
 

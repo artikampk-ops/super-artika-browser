@@ -221,7 +221,9 @@
   function reportBounds() {
     if (!content) return;
     const r = content.getBoundingClientRect();
-    void api.setPageBounds(r.left, r.top, r.width, r.height);
+    // devicePixelRatio includes any zoom of the shell (Windows' "Make text bigger" setting
+    // zooms it), so the app can turn these CSS pixels into window units.
+    void api.setPageBounds(r.left, r.top, r.width, r.height, window.devicePixelRatio);
   }
 
   async function open(kind: PageKind, id: number, owner?: number) {
