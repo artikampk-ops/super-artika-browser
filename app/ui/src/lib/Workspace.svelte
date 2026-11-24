@@ -258,6 +258,19 @@
     const observer = new ResizeObserver(reportBounds);
     if (content) observer.observe(content);
     window.addEventListener('resize', reportBounds);
+    // A zoom change (Windows text size, display scale) can land after the resize that came
+    // with it, so report again whenever devicePixelRatio itself changes.
+    let ratioQuery: MediaQueryList | null = null;
+    const watchRatio = () => {
+      ratioQuery?.removeEventListener('change', onRatio);
+      ratioQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      ratioQuery.addEventListener('change', onRatio);
+    };
+    const onRatio = () => {
+      reportBounds();
+      watchRatio();
+    };
+    watchRatio();
     reportBounds();
     const unlisten = [events.pages(v => (pages = v)), events.shortcut(shortcut), events.inbox(v => (inbox = v)), events.updateReady(v => (update = v))];
     void api.updateReady().then(v => (update = v));
@@ -284,6 +297,7 @@
     return () => {
       observer.disconnect();
       window.removeEventListener('resize', reportBounds);
+      ratioQuery?.removeEventListener('change', onRatio);
       window.removeEventListener('keydown', onKey);
       unlisten.forEach(p => p.then(f => f()));
     };
