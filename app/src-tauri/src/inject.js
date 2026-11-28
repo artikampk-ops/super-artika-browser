@@ -4,7 +4,8 @@
  *    super_admin is exempt. Navigation is guarded natively as well.
  *  - Notification hook and unread-count scan (inbox comes in M3)
  *  - "page is always visible" override, as in 1.3.14 site-guard.js
- *  - ARTIKA keyboard shortcuts while the page has focus (Ctrl+T/W/Tab/L/H/1-9, F5)
+ *  - ARTIKA keyboard shortcuts while the page has focus (Ctrl+T/W/Tab/L/H/1-9, F5), and
+ *    zoom: Ctrl+plus/minus/0 and Ctrl+mouse wheel
  * "__ARTIKA_ROLE__" below is replaced with the signed-in role (a JSON string) by the app.
  */
 (() => {
@@ -223,9 +224,31 @@
       else if (k === 'l') name = 'address';
       else if (k === 'h') name = 'home';
       else if (/^[1-9]$/.test(k)) name = 'profile-' + k;
+      // Zoom, as in Chrome (also the number pad's + and -).
+      else if (k === '=' || k === '+') name = 'zoom-in';
+      else if (k === '-' || k === '_') name = 'zoom-out';
+      else if (k === '0') name = 'zoom-reset';
     }
     if (name) { e.preventDefault(); e.stopImmediatePropagation(); shortcut(name); }
   }, true);
+
+  // Ctrl + mouse wheel zooms (a touchpad pinch arrives the same way): one step per wheel
+  // notch, small touchpad movements add up to a step.
+  let zoomWheel = 0;
+  let zoomWheelAt = 0;
+  window.addEventListener('wheel', e => {
+    if (!e.ctrlKey || e.altKey || e.metaKey) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const now = Date.now();
+    if (now - zoomWheelAt > 400) zoomWheel = 0;
+    zoomWheelAt = now;
+    zoomWheel += e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 100 : 1);
+    if (Math.abs(zoomWheel) >= 50) {
+      shortcut(zoomWheel < 0 ? 'zoom-in' : 'zoom-out');
+      zoomWheel = 0;
+    }
+  }, { capture: true, passive: false });
 
   window.addEventListener('error', e => push('page-error', { message: String(e.message).slice(0, 200) }));
 })();

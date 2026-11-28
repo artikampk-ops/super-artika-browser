@@ -110,6 +110,7 @@ pub fn create(app: &AppHandle, spec: PageSpec, on_navigation: impl Fn(&Url) -> b
 
 pub fn close(app: &AppHandle, label: &str) {
     LABELS.lock().unwrap().remove(label);
+    crate::zoom::forget(label);
     engine::close(app, label);
 }
 
@@ -126,6 +127,11 @@ pub fn navigate(app: &AppHandle, label: &str, url: &Url) {
 
 pub fn eval(app: &AppHandle, label: &str, js: &str) {
     engine::eval(app, label, js);
+}
+
+/// Page zoom, 1.0 = 100% (see zoom.rs).
+pub fn set_zoom(app: &AppHandle, label: &str, level: f64) {
+    engine::set_zoom(app, label, level);
 }
 
 /// Linux: lets pages be placed over the shell (see the Linux engine). Call once, right
@@ -303,6 +309,11 @@ mod engine {
     pub fn eval(app: &AppHandle, label: &str, js: &str) {
         let (label, js) = (label.to_string(), js.to_string());
         later(app, move || with_page(&label, |w| drop(w.evaluate_script(&js))));
+    }
+
+    pub fn set_zoom(app: &AppHandle, label: &str, level: f64) {
+        let label = label.to_string();
+        later(app, move || with_page(&label, |w| drop(w.zoom(level))));
     }
 
     pub fn focus(app: &AppHandle, label: &str) {
@@ -733,6 +744,18 @@ mod engine {
         if let Some(w) = app.get_webview(label) {
             let _ = w.eval(js);
         }
+    }
+
+    pub fn set_zoom(app: &AppHandle, label: &str, level: f64) {
+        use webkit2gtk::WebViewExt;
+        let label = label.to_string();
+        let _ = app.run_on_main_thread(move || {
+            WIDGETS.with(|w| {
+                if let Some(view) = w.borrow().get(&label) {
+                    view.set_zoom_level(level);
+                }
+            })
+        });
     }
 
     pub fn focus(app: &AppHandle, label: &str) {

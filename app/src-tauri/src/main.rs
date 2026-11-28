@@ -7,6 +7,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod apps;
 mod auth;
 mod handover;
 mod idmanager;
@@ -17,6 +19,7 @@ mod team;
 mod transfer;
 mod upkeep;
 mod updates;
+mod zoom;
 
 use artika_api::{Client, User, Workspace};
 use artika_store::Vault;
@@ -105,6 +108,8 @@ struct TabView {
     url: String,
     title: String,
     live: bool,
+    /// Page zoom of the tab's site, 1.0 = 100%.
+    zoom: f64,
 }
 
 #[derive(Clone, Serialize)]
@@ -150,7 +155,7 @@ fn emit_pages(app: &AppHandle) {
                 .tabs
                 .all()
                 .iter()
-                .map(|t| TabView { id: t.id, key: t.key.clone(), kind: t.kind.clone(), profile: t.profile, owner: t.owner, url: t.url.clone(), title: t.title.clone(), live: t.live() })
+                .map(|t| TabView { id: t.id, key: t.key.clone(), kind: t.kind.clone(), profile: t.profile, owner: t.owner, url: t.url.clone(), title: t.title.clone(), live: t.live(), zoom: zoom::level_for(app, &t.url) })
                 .collect(),
         }
     };
@@ -197,6 +202,7 @@ fn create_page(app: &AppHandle, tab_id: u64, label: &str, url: &str) -> Result<(
     let tab = state.pages.lock().unwrap().tabs.get(tab_id).cloned().ok_or("tab closed")?;
     let role = state.session.lock().unwrap().current.as_ref().map(|c| c.user.role.clone()).ok_or("Not signed in")?;
     let url = Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https")).unwrap_or_else(|| Url::parse(home_url(&tab.kind)).unwrap());
+    let zoom_url = url.to_string();
     let nav_app = app.clone();
     let nav_label = label.to_string();
     let nav_role = role.clone();
@@ -217,7 +223,7 @@ fn create_page(app: &AppHandle, tab_id: u64, label: &str, url: &str) -> Result<(
         },
         events: page_events(app.clone()),
     };
-    pages::create(app, spec, move |url| {
+    let created = pages::create(app, spec, move |url| {
         if artika_policy::is_restricted_url(url, &nav_role) {
             let fallback = Url::parse(artika_policy::fallback_for(url)).unwrap();
             let (app, label) = (nav_app.clone(), nav_label.clone());
@@ -229,7 +235,50 @@ fn create_page(app: &AppHandle, tab_id: u64, label: &str, url: &str) -> Result<(
             return false;
         }
         true
-    })
+    });
+    if created.is_ok() {
+        // Before the first paint, so a zoomed site doesn't jump.
+        apply_zoom(app, label, &zoom_url);
+    }
+    created
+}
+
+/// Gives page `label` the zoom saved for the site it shows, unless it already has it.
+fn apply_zoom(app: &AppHandle, label: &str, url: &str) {
+    let level = zoom::level_for(app, url);
+    if zoom::mark_applied(label, level) {
+        pages::set_zoom(app, label, level);
+    }
+}
+
+/// Ctrl+plus / Ctrl+minus / Ctrl+0 (or the toolbar's zoom buttons) for the shown tab:
+/// "in", "out" or "reset". Every loaded tab of the same site follows, as in Chrome.
+fn change_zoom(app: &AppHandle, direction: &str) -> Result<f64, String> {
+    let state = app.state::<AppState>();
+    let url = state.pages.lock().unwrap().tabs.active().map(|t| t.url.clone()).ok_or("No page is open")?;
+    let site = zoom::site(&url).ok_or("This page can't be zoomed")?;
+    let level = zoom::step(zoom::level_for(app, &url), direction);
+    zoom::set_for(app, &url, level);
+    let same_site: Vec<(String, String)> = state
+        .pages
+        .lock()
+        .unwrap()
+        .tabs
+        .all()
+        .iter()
+        .filter_map(|t| Some((t.label.clone()?, t.url.clone())))
+        .filter(|(_, u)| zoom::site(u).as_deref() == Some(site.as_str()))
+        .collect();
+    for (label, url) in same_site {
+        apply_zoom(app, &label, &url);
+    }
+    emit_pages(app);
+    Ok(level)
+}
+
+#[tauri::command]
+fn zoom_page(app: AppHandle, direction: String) -> Result<f64, String> {
+    change_zoom(&app, &direction)
 }
 
 /// Address/title reports and pop-up requests from the pages.
@@ -240,6 +289,10 @@ fn page_events(app: AppHandle) -> pages::Events {
                 let state = app.state::<AppState>();
                 let mut p = state.pages.lock().unwrap();
                 let changed = p.tabs.update(&label, url.as_deref(), title.as_deref());
+                if let Some(url) = url.as_deref() {
+                    // A link to another site gets that site's zoom.
+                    apply_zoom(&app, &label, url);
+                }
                 let key = p.tabs.by_label(&label).map(|t| t.key.clone());
                 // The account's other loaded tabs, for its unread count.
                 let siblings: Vec<String> = key.as_ref().map(|k| p.tabs.all().iter().filter(|t| &t.key == k).filter_map(|t| t.label.clone()).collect()).unwrap_or_default();
@@ -312,6 +365,7 @@ fn page_shortcut(app: &AppHandle, name: &str) {
         other if other.starts_with("profile-") => {
             let _ = app.emit("shortcut", other);
         }
+        "zoom-in" | "zoom-out" | "zoom-reset" => drop(change_zoom(app, &name[5..])),
         _ => {}
     }
 }
@@ -733,6 +787,8 @@ fn main() {
             notify::start(app.handle().clone());
             transfer::start(app.handle().clone());
             upkeep::start(app.handle().clone());
+            #[cfg(windows)]
+            apps::start(app.handle().clone());
             handover::start(app.handle().clone());
             idmanager::register_shortcut(app.handle());
             updates::start(app.handle().clone());
@@ -752,6 +808,7 @@ fn main() {
             cycle_tab,
             navigate,
             page_action,
+            zoom_page,
             notify::inbox,
             notify::inbox_read,
             notify::inbox_dismiss,

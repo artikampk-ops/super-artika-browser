@@ -62,6 +62,8 @@ export interface TabView {
   url: string;
   title: string;
   live: boolean;
+  /** Page zoom of the tab's site, 1 = 100%. */
+  zoom: number;
 }
 
 /** A person the signed-in user can see (everyone for admins, else their own team). */
@@ -175,6 +177,8 @@ export const api = {
   showHome: () => invoke<void>('show_home'),
   openProfile: (kind: PageKind, id: number, owner?: number) => invoke<void>('open_profile', { kind, id, owner: owner ?? null }),
   pageAction: (action: 'back' | 'forward' | 'reload' | 'chat') => invoke<void>('page_action', { action }),
+  /** Zooms the shown tab's site; the new level arrives with the pages event. */
+  zoomPage: (direction: 'in' | 'out' | 'reset') => invoke<number>('zoom_page', { direction }).then(() => {}),
   showTab: (id: number) => invoke<void>('show_tab', { id }),
   closeTab: (id: number) => invoke<void>('close_tab', { id }),
   moveTab: (id: number, target: number, after: boolean) => invoke<void>('move_tab', { id, target, after }),

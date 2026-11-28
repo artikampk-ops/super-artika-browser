@@ -1,6 +1,6 @@
 [package]
 name = "super-artika"
-version = "0.11.4"
+version = "0.11.5"
 description = "Super ARTIKA Browser"
 edition = "2021"
 publish = false
@@ -38,6 +38,9 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Syst
 rusqlite = { version = "0.32", features = ["bundled"] }
 aes-gcm = "0.10"
 base64 = "0.22"
+# apps.rs: the installed-programs list, and checking the Artika communication installer.
+winreg = "0.55"
+sha2 = "0.10"
 
 # Linux: pages are placed with GTK directly (Tauri stacks child webviews). Same gtk as tauri.
 [target.'cfg(target_os = "linux")'.dependencies]

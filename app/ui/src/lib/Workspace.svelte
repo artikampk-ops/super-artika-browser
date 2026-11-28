@@ -290,6 +290,9 @@
       else if (k === 't' && activeTab) void run(() => api.newTab());
       else if (k === 'w' && activeTab) void run(() => api.closeTab(activeTab.id));
       else if (k === 'Tab' && activeTab) void run(() => api.cycleTab(!e.shiftKey));
+      else if ((k === '=' || k === '+') && activeTab) void run(() => api.zoomPage('in'));
+      else if ((k === '-' || k === '_') && activeTab) void run(() => api.zoomPage('out'));
+      else if (k === '0' && activeTab) void run(() => api.zoomPage('reset'));
       else return;
       e.preventDefault();
     };
@@ -391,6 +394,13 @@
         <input bind:this={address} value={addressText} disabled={!activeTab} placeholder={activeTab ? '' : 'Open a profile to browse'} spellcheck="false" aria-label="Address (Ctrl+L)"
           oninput={e => (typed = e.currentTarget.value)} onblur={() => (typed = null)} onkeydown={e => e.key === 'Escape' && (typed = null, address?.blur())} />
       </form>
+      {#if activeTab && Math.abs(activeTab.zoom - 1) > 0.001}
+        <span class="zoom" role="group" aria-label="Page zoom">
+          <button class="zoom-step" onclick={() => run(() => api.zoomPage('out'))} aria-label="Zoom out" title="Zoom out (Ctrl+minus)"><Icon name="minus" size={13} /></button>
+          <button class="zoom-level" onclick={() => run(() => api.zoomPage('reset'))} title="Page zoom for this site. Click to reset to 100% (Ctrl+0)">{Math.round(activeTab.zoom * 100)}%</button>
+          <button class="zoom-step" onclick={() => run(() => api.zoomPage('in'))} aria-label="Zoom in" title="Zoom in (Ctrl+plus)"><Icon name="plus" size={13} /></button>
+        </span>
+      {/if}
       {#if !online}<span class="chip warn">Offline · retrying</span>{/if}
       {#if error}<span class="chip warn" title={error}>{error}</span>{/if}
       {#if update}<button class="btn small primary" disabled={updating} onclick={restartToUpdate} title="Version {update.version} is downloaded. Your tabs come back after the restart.">{updating ? 'Restarting…' : `Restart to update (${update.version})`}</button>{/if}
@@ -484,5 +494,10 @@
   .address input { width: 100%; height: 32px; border-radius: 999px; border: 1px solid var(--line); background: var(--chrome); padding: 0 14px; font-size: 13px; color: var(--text); }
   .address input:focus { outline: none; border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft); background: var(--field); }
   .address input:disabled { opacity: 0.6; }
+  .zoom { display: inline-flex; align-items: center; height: 30px; border: 1px solid var(--line); border-radius: 999px; background: var(--chrome); overflow: hidden; flex-shrink: 0; }
+  .zoom button { height: 100%; border: 0; background: transparent; color: var(--text); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+  .zoom button:hover { background: var(--accent-soft); }
+  .zoom-step { width: 28px; }
+  .zoom-level { min-width: 48px; padding: 0 4px; font-size: 12px; font-variant-numeric: tabular-nums; border-left: 1px solid var(--line) !important; border-right: 1px solid var(--line) !important; }
   .content { position: relative; min-height: 0; background: var(--bg); }
 </style>
