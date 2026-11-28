@@ -7,9 +7,9 @@
 //! - Artika communication, the office messenger, is installed as its own app: the
 //!   version pinned below, from its public release, and only when the download matches
 //!   the pinned SHA-256. The installer is per-user and runs silently, so no administrator
-//!   and no Windows prompt is needed. An older version is updated the same way; while it
-//!   is open, only once nobody has used the PC for 10 minutes (the installer closes it),
-//!   and it is opened again afterwards.
+//!   and no Windows prompt is needed. An older version is updated the same way, right
+//!   away: if it is open, the installer closes it and it is opened again afterwards (it
+//!   then asks for its password, as after a restart).
 //! - The old Electron Artika communication (0.3/0.4) is removed once 0.5 has moved its
 //!   account into its own folder (0.5 does that on its first start): that uninstaller
 //!   deletes the account key it finds, so it must not run before.
@@ -33,13 +33,10 @@ const COMM_SHA256: &str = "f912cd6c771e7dc80f222896afeb1e2dc12f0192ee587ae79c595
 const COMM_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 const COMM_EXE: &str = "artika-communication.exe";
-/// A running messenger is only updated once nobody has used the PC for this long: the
-/// installer closes it, and it then asks for its password again.
-const UPGRADE_IDLE: Duration = Duration::from_secs(10 * 60);
 
 const FIRST_RUN: Duration = Duration::from_secs(60);
 const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
-/// While an update waits for the PC to be idle.
+/// After a failed download or install (offline, for example).
 const RETRY_SOON: Duration = Duration::from_secs(10 * 60);
 const UNINSTALL_WAIT: Duration = Duration::from_secs(120);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -50,21 +47,21 @@ pub fn start(app: AppHandle) {
         tokio::time::sleep(FIRST_RUN).await;
         loop {
             let worker = app.clone();
-            let (lines, waiting) = tauri::async_runtime::spawn_blocking(move || run_once(&worker)).await.unwrap_or_default();
+            let (lines, retry) = tauri::async_runtime::spawn_blocking(move || run_once(&worker)).await.unwrap_or_default();
             log(&app, &lines);
-            tokio::time::sleep(if waiting { RETRY_SOON } else { EVERY }).await;
+            tokio::time::sleep(if retry { RETRY_SOON } else { EVERY }).await;
         }
     });
 }
 
 /// One pass; returns what happened (nothing when there was nothing to do), and whether
-/// an update is waiting for the PC to be idle.
+/// installing the messenger failed and should be tried again soon.
 fn run_once(app: &AppHandle) -> (Vec<String>, bool) {
     let mut lines = vec![];
     remove_old_browser(&mut lines);
-    let waiting = install_communication(app, &mut lines);
+    let retry = !install_communication(app, &mut lines);
     remove_old_communication(&mut lines);
-    (lines, waiting)
+    (lines, retry)
 }
 
 // ---- Programs and Features entries ----
@@ -237,18 +234,15 @@ fn remove_old_browser(lines: &mut Vec<String>) {
 
 // ---- Artika communication ----
 
-/// Installs or updates the messenger. Returns true while an update waits for the PC to
-/// be idle (the messenger is open and someone is using the PC).
+/// Installs or updates the messenger, even while it is open. Returns false when that
+/// failed (it is tried again soon).
 fn install_communication(app: &AppHandle, lines: &mut Vec<String>) -> bool {
     let installed: Vec<Entry> = entries().into_iter().filter(is_communication).collect();
     if installed.iter().any(|e| at_least(&e.version, COMM_VERSION)) {
-        return false;
+        return true;
     }
     let update = !installed.is_empty();
     let was_open = running(COMM_EXE);
-    if was_open && idle_time() < UPGRADE_IDLE {
-        return true;
-    }
     match download_and_install(app) {
         Ok(()) => {
             lines.push(format!("{} Artika communication {COMM_VERSION}", if update { "updated to" } else { "installed" }));
@@ -258,23 +252,11 @@ fn install_communication(app: &AppHandle, lines: &mut Vec<String>) -> bool {
                     let _ = Command::new(exe).spawn();
                 }
             }
+            true
         }
-        Err(e) => lines.push(format!("could not install Artika communication {COMM_VERSION}: {e}")),
-    }
-    false
-}
-
-/// How long since the last keyboard or mouse input anywhere on this PC.
-fn idle_time() -> Duration {
-    use windows::Win32::System::SystemInformation::GetTickCount;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-    // SAFETY: a correctly sized LASTINPUTINFO that lives for the call.
-    unsafe {
-        if GetLastInputInfo(&mut info).as_bool() {
-            Duration::from_millis(u64::from(GetTickCount().wrapping_sub(info.dwTime)))
-        } else {
-            Duration::ZERO
+        Err(e) => {
+            lines.push(format!("could not install Artika communication {COMM_VERSION}: {e}"));
+            false
         }
     }
 }
