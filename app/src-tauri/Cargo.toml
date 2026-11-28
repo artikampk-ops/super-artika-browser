@@ -1,6 +1,6 @@
 [package]
 name = "super-artika"
-version = "0.11.5"
+version = "0.11.6"
 description = "Super ARTIKA Browser"
 edition = "2021"
 publish = false
@@ -32,7 +32,7 @@ artika-handover = { path = "../../crates/handover" }
 wry = "0.57"
 # Same versions as wry 0.57, for WebView2's cookie manager.
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse"] }
 # Reading ARTIKA 1.3.x's saved logins (logins.rs): its SQLite database and its
 # Electron safeStorage files.
 rusqlite = { version = "0.32", features = ["bundled"] }
