@@ -69,6 +69,17 @@ struct Entry {
     quiet: Option<String>,
 }
 
+impl Entry {
+    /// "ARTIKA Browser 1.3.16": electron-builder already puts the version in the name.
+    fn label(&self) -> String {
+        if self.version.is_empty() || self.name.ends_with(&self.version) {
+            self.name.clone()
+        } else {
+            format!("{} {}", self.name, self.version)
+        }
+    }
+}
+
 fn entries() -> Vec<Entry> {
     let mut out = vec![];
     for (hive, per_user) in [(HKEY_CURRENT_USER, true), (HKEY_LOCAL_MACHINE, false)] {
@@ -191,7 +202,7 @@ fn remove_old_browser(lines: &mut Vec<String>) {
     let mut removed = false;
     for entry in old {
         if !entry.per_user {
-            lines.push(format!("{} {} is installed for all users; it needs an administrator to remove", entry.name, entry.version));
+            lines.push(format!("{} is installed for all users; it needs an administrator to remove", entry.label()));
             continue;
         }
         // Since the switch it only opens Super ARTIKA, so nothing is lost by closing it.
@@ -199,9 +210,9 @@ fn remove_old_browser(lines: &mut Vec<String>) {
         match uninstall(&entry) {
             Ok(()) => {
                 removed = true;
-                lines.push(format!("removed {} {}", entry.name, entry.version));
+                lines.push(format!("removed {}", entry.label()));
             }
-            Err(e) => lines.push(format!("could not remove {} {}: {e}", entry.name, entry.version)),
+            Err(e) => lines.push(format!("could not remove {}: {e}", entry.label())),
         }
     }
     if removed {
@@ -282,12 +293,12 @@ fn remove_old_communication(lines: &mut Vec<String>) {
     }
     for entry in old {
         if !entry.per_user {
-            lines.push(format!("{} {} is installed for all users; it needs an administrator to remove", entry.name, entry.version));
+            lines.push(format!("{} is installed for all users; it needs an administrator to remove", entry.label()));
             continue;
         }
         match uninstall(&entry) {
-            Ok(()) => lines.push(format!("removed {} {}", entry.name, entry.version)),
-            Err(e) => lines.push(format!("could not remove {} {}: {e}", entry.name, entry.version)),
+            Ok(()) => lines.push(format!("removed {}", entry.label())),
+            Err(e) => lines.push(format!("could not remove {}: {e}", entry.label())),
         }
     }
     // Both versions used the same shortcut name; the old uninstaller took it away.
@@ -371,6 +382,12 @@ mod tests {
         assert!(is_old_communication(&old) && !is_communication(&old));
         assert!(is_communication(&new) && !is_old_communication(&new));
         assert!(!is_communication(&super_artika) && !is_old_browser(&new));
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(entry("ARTIKA Browser 1.3.16", "1.3.16", "").label(), "ARTIKA Browser 1.3.16");
+        assert_eq!(entry("Artika communication", "0.5.0", "").label(), "Artika communication 0.5.0");
     }
 
     #[test]
