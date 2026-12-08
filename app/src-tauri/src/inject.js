@@ -218,7 +218,8 @@
     let name = null;
     if (k === 'F5' && !e.ctrlKey && !e.altKey) { e.preventDefault(); location.reload(); return; }
     if (e.ctrlKey && !e.altKey && !e.metaKey) {
-      if (k === 't') name = 'new-tab';
+      if (k === 't' && e.shiftKey) name = 'reopen-tab';
+      else if (k === 't') name = 'new-tab';
       else if (k === 'w') name = 'close-tab';
       else if (k === 'Tab') name = e.shiftKey ? 'prev-tab' : 'next-tab';
       else if (k === 'l') name = 'address';

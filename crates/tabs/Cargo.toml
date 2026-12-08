@@ -6,3 +6,4 @@ description = "Tabs and the live-page budget for Super ARTIKA (pure logic, no we
 
 [dependencies]
 serde = { workspace = true }
+url = { workspace = true }
