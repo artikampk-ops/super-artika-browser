@@ -6,7 +6,7 @@
 
   // The ID Manager window (Alt+Space): the signed-in user's profiles, to open or close.
   let session = $state<SessionView | null>(null);
-  let pages = $state<PagesView>({ active: null, tabs: [] });
+  let pages = $state<PagesView>({ active: null, tabs: [], can_reopen: false });
 
   const entries = $derived.by(() => {
     if (!session) return [];

@@ -26,6 +26,28 @@ pub enum PageEvent {
     /// The page asked for a new window (window.open, target=_blank). It is never opened as
     /// a window; the app decides (a new tab, or an ARTIKA shortcut).
     NewWindow { label: String, url: Url },
+    /// A file the page downloaded (an attachment, an agreement, an invoice) finished, or
+    /// failed. `path` is where it was saved.
+    Downloaded { path: Option<PathBuf>, success: bool },
+}
+
+/// Where a download is saved: the user's Downloads folder, under the name the site gave,
+/// never over an existing file ("agreement (2).pdf").
+pub fn download_target(app: &AppHandle, suggested: &std::path::Path) -> PathBuf {
+    use tauri::Manager;
+    let folder = app.path().download_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let name = suggested.file_name().and_then(|n| n.to_str()).filter(|n| !n.trim().is_empty()).unwrap_or("download");
+    // Only the file name: no folders from the site.
+    let name: String = name.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
+    let path = folder.join(&name);
+    if !path.exists() {
+        return path;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.clone(), String::new()),
+    };
+    (2..1000).map(|n| folder.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap_or(path)
 }
 
 pub type Events = Arc<dyn Fn(PageEvent) + Send + Sync>;
@@ -240,7 +262,9 @@ mod engine {
             let mut context = WebContext::new(Some(udf));
             let (title_events, title_label, title_app) = (events.clone(), label.clone(), handle.clone());
             let (load_events, load_label) = (events.clone(), label.clone());
-            let (popup_events, popup_label) = (events, label.clone());
+            let (popup_events, popup_label) = (events.clone(), label.clone());
+            let download_app = handle.clone();
+            let done_events = events;
             let webview = WebViewBuilder::new_with_web_context(&mut context)
                 .with_url(url)
                 .with_visible(false)
@@ -269,6 +293,16 @@ mod engine {
                         popup_events(PageEvent::NewWindow { label: popup_label.clone(), url });
                     }
                     wry::NewWindowResponse::Deny
+                })
+                // Files (PDFs, Word and Excel files, images): saved to Downloads, then the
+                // app opens them (see main.rs). Before this, only files the page could show
+                // itself opened.
+                .with_download_started_handler(move |_url, path| {
+                    *path = super::download_target(&download_app, path);
+                    true
+                })
+                .with_download_completed_handler(move |_url, path, success| {
+                    done_events(PageEvent::Downloaded { path, success });
                 })
                 .with_profile_name(profile)
                 .build_as_child(&window)
@@ -557,7 +591,7 @@ mod engine {
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::Duration;
-    use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
+    use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, WebviewBuilder};
     use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl};
     use url::Url;
 
@@ -609,10 +643,27 @@ mod engine {
                 }
             });
         let popup_label = spec.label.clone();
-        let builder = builder.on_new_window(move |url, _features| {
-            popup_events(PageEvent::NewWindow { label: popup_label.clone(), url });
-            NewWindowResponse::Deny
-        });
+        let download_events = spec.events.clone();
+        let download_app = app.clone();
+        let builder = builder
+            .on_new_window(move |url, _features| {
+                popup_events(PageEvent::NewWindow { label: popup_label.clone(), url });
+                NewWindowResponse::Deny
+            })
+            // Files: saved to Downloads, then opened by the app (see main.rs). Without this
+            // WebKit has nowhere to put a download and the file never arrives.
+            .on_download(move |_webview, event| {
+                match event {
+                    DownloadEvent::Requested { destination, .. } => {
+                        *destination = super::download_target(&download_app, destination);
+                    }
+                    DownloadEvent::Finished { path, success, .. } => {
+                        download_events(PageEvent::Downloaded { path, success });
+                    }
+                    _ => {}
+                }
+                true
+            });
         let webview = window
             .add_child(builder, LogicalPosition::new(0.0, 0.0), LogicalSize::new(10.0, 10.0))
             .map_err(|e| e.to_string())?;

@@ -116,6 +116,8 @@ struct TabView {
 struct PagesView {
     active: Option<u64>,
     tabs: Vec<TabView>,
+    /// A closed tab can be brought back (Ctrl+Shift+T).
+    can_reopen: bool,
 }
 
 #[derive(Serialize)]
@@ -157,6 +159,7 @@ fn emit_pages(app: &AppHandle) {
                 .iter()
                 .map(|t| TabView { id: t.id, key: t.key.clone(), kind: t.kind.clone(), profile: t.profile, owner: t.owner, url: t.url.clone(), title: t.title.clone(), live: t.live(), zoom: zoom::level_for(app, &t.url) })
                 .collect(),
+            can_reopen: p.tabs.can_reopen(),
         }
     };
     let _ = app.emit("pages", view);
@@ -306,6 +309,10 @@ fn page_events(app: AppHandle) -> pages::Events {
                 notify::title_changed(&app, &key, &label, &title, &siblings);
             }
         }
+        pages::PageEvent::Downloaded { path, success } => {
+            let app = app.clone();
+            std::thread::spawn(move || finish_download(&app, path, success));
+        }
         pages::PageEvent::NewWindow { label, url } => {
             let app = app.clone();
             // Off the main thread: opening a tab waits for the main thread.
@@ -331,6 +338,60 @@ fn page_events(app: AppHandle) -> pages::Events {
             });
         }
     })
+}
+
+/// Files that open by themselves after downloading: documents and pictures. Anything else
+/// (programs, scripts, archives, Office files with macros) is only shown in its folder, so
+/// a link can never start a program.
+const OPEN_AFTER_DOWNLOAD: &[&str] = &["pdf", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx", "txt", "rtf", "odt", "ods", "odp", "png", "jpg", "jpeg", "gif", "webp"];
+
+#[derive(Clone, Serialize)]
+struct DownloadView {
+    name: String,
+    /// Opened in its program; otherwise shown in the Downloads folder.
+    opened: bool,
+    success: bool,
+}
+
+fn finish_download(app: &AppHandle, path: Option<PathBuf>, success: bool) {
+    let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let file = path.filter(|p| success && p.is_file());
+    let opened = match &file {
+        Some(p) => {
+            let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            if OPEN_AFTER_DOWNLOAD.contains(&ext.as_str()) {
+                open_with_system(p, false);
+                true
+            } else {
+                open_with_system(p, true);
+                false
+            }
+        }
+        None => false,
+    };
+    let _ = app.emit("download", DownloadView { name, opened, success: file.is_some() });
+}
+
+/// Opens a file in its usual program, or (`reveal`) shows it selected in its folder.
+fn open_with_system(path: &std::path::Path, reveal: bool) {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if reveal {
+            // Explorer wants the path quoted after the comma, which normal argument quoting
+            // does not do.
+            use std::os::windows::process::CommandExt;
+            cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+        } else {
+            cmd.arg(path);
+        }
+        let _ = cmd.spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let target = if reveal { path.parent().unwrap_or(path) } else { path };
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
 }
 
 /// A shortcut pressed while a page had the keyboard (see inject.js).
@@ -366,8 +427,15 @@ fn page_shortcut(app: &AppHandle, name: &str) {
             let _ = app.emit("shortcut", other);
         }
         "zoom-in" | "zoom-out" | "zoom-reset" => drop(change_zoom(app, &name[5..])),
+        "reopen-tab" => drop(reopen_closed_tab(app)),
         _ => {}
     }
+}
+
+/// Ctrl+Shift+T: the most recently closed tab comes back, signed in, at its last address.
+fn reopen_closed_tab(app: &AppHandle) -> Result<(), String> {
+    let changes = app.state::<AppState>().pages.lock().unwrap().tabs.reopen_closed().1;
+    apply(app, changes)
 }
 
 fn new_tab_in_active(app: &AppHandle, url: Option<&str>) -> Result<(), String> {
@@ -432,17 +500,21 @@ fn restore_tabs(app: &AppHandle, view: &SessionView) {
 /// Closes the tabs of `workspace`'s owner whose profile or Discord account is no longer
 /// assigned to them (the Discord default, id 0, always stays).
 fn prune_pages(app: &AppHandle, workspace: &Workspace) {
-    close_pages_where(app, |t| {
-        t.owner == workspace.user_id
-            && match t.kind.as_str() {
-                "x" => !workspace.profiles.iter().any(|x| x.id == t.profile),
-                _ => t.profile != 0 && !workspace.discord_accounts.iter().any(|a| a.id == t.profile),
+    let gone = |kind: &str, profile: i64, owner: i64| {
+        owner == workspace.user_id
+            && match kind {
+                "x" => !workspace.profiles.iter().any(|x| x.id == profile),
+                _ => profile != 0 && !workspace.discord_accounts.iter().any(|a| a.id == profile),
             }
-    });
+    };
+    // A closed tab of a profile taken away must not be reopened either.
+    app.state::<AppState>().pages.lock().unwrap().tabs.forget_closed(|_, kind, profile, owner| gone(kind, profile, owner));
+    close_pages_where(app, |t| gone(&t.kind, t.profile, t.owner));
 }
 
 /// Closes every tab of one owner (a deleted user).
 fn close_owner_pages(app: &AppHandle, owner: i64) {
+    app.state::<AppState>().pages.lock().unwrap().tabs.forget_closed(|_, _, _, o| o == owner);
     close_pages_where(app, |t| t.owner == owner);
 }
 
@@ -478,6 +550,8 @@ fn sign_out_locally(app: &AppHandle, reason: Option<&str>) {
     let changes = {
         let mut p = state.pages.lock().unwrap();
         let changes = p.tabs.close_where(|_| true);
+        // The next person to sign in on this PC must not reopen these.
+        p.tabs.forget_closed(|_, _, _, _| true);
         p.last_save = None;
         changes
     };
@@ -580,14 +654,65 @@ fn show_home(app: AppHandle, state: State<'_, AppState>) {
 /// of the signed-in user, or of `owner` when an admin or manager opened that person's
 /// workspace: its last used tab, or a new tab at its home page. Each owner's profiles keep
 /// their own sign-in, as in 1.3.14.
+///
+/// Switching from an X post or X profile page to an X profile that has no tab yet opens
+/// that profile on the same post or profile page instead of its home page, so an agent can
+/// carry on from the same post with the next ID. A profile that already has tabs shows them
+/// as they were (nothing reloads).
 #[tauri::command]
 async fn open_profile(app: AppHandle, state: State<'_, AppState>, kind: String, id: i64, owner: Option<i64>) -> Result<(), String> {
+    let owner = check_profile(&state, &kind, id, owner)?;
+    let key = profile_key(&kind, owner, id);
+    let changes = {
+        let mut p = state.pages.lock().unwrap();
+        let has_tabs = p.tabs.all().iter().any(|t| t.key == key);
+        let carried = if has_tabs { None } else { p.tabs.active().and_then(|t| carry_over_url(t, &kind)) };
+        match carried {
+            Some(url) => p.tabs.open(&key, &kind, id, owner, &url).1,
+            None => p.tabs.open_profile(&key, &kind, id, owner, home_url(&kind)).1,
+        }
+    };
+    apply(&app, changes)
+}
+
+/// Opens the page shown now in another profile of the same site, in a new tab of that
+/// profile (its other tabs stay as they are). For following from one post with several IDs.
+#[tauri::command]
+async fn open_in_profile(app: AppHandle, state: State<'_, AppState>, kind: String, id: i64, owner: Option<i64>) -> Result<(), String> {
+    let owner = check_profile(&state, &kind, id, owner)?;
+    let key = profile_key(&kind, owner, id);
+    let changes = {
+        let mut p = state.pages.lock().unwrap();
+        let active = p.tabs.active().cloned().ok_or("No page is open")?;
+        if active.kind != kind {
+            return Err("Pick an ID of the same site".into());
+        }
+        if active.key == key {
+            return Ok(());
+        }
+        p.tabs.open(&key, &kind, id, owner, &active.url).1
+    };
+    apply(&app, changes)
+}
+
+/// The X post or X profile address to carry over when switching to another X profile, or
+/// None (another site, X's home, search, settings and other X pages).
+fn carry_over_url(active: &Tab, kind: &str) -> Option<String> {
+    if active.kind != "x" || kind != "x" {
+        return None;
+    }
+    artika_tabs::x_page_to_carry(&active.url)
+}
+
+/// The profile may be opened by the signed-in user: their own, or one in a workspace they
+/// opened (admins and managers). Returns the owner.
+fn check_profile(state: &State<'_, AppState>, kind: &str, id: i64, owner: Option<i64>) -> Result<i64, String> {
     let (owner, allowed) = {
         let s = state.session.lock().unwrap();
         let view = s.current.as_ref().ok_or("Not signed in")?;
         let owner = owner.unwrap_or(view.user.id);
         let workspace = if owner == view.user.id { Some(&view.workspace) } else { s.viewed.get(&owner) };
-        let allowed = workspace.is_some_and(|w| match kind.as_str() {
+        let allowed = workspace.is_some_and(|w| match kind {
             "x" => w.profiles.iter().any(|p| p.id == id),
             "discord" => id == 0 || w.discord_accounts.iter().any(|a| a.id == id),
             _ => false,
@@ -597,9 +722,13 @@ async fn open_profile(app: AppHandle, state: State<'_, AppState>, kind: String, 
     if !allowed {
         return Err("This profile is not assigned to this workspace".into());
     }
-    let key = profile_key(&kind, owner, id);
-    let changes = state.pages.lock().unwrap().tabs.open_profile(&key, &kind, id, owner, home_url(&kind)).1;
-    apply(&app, changes)
+    Ok(owner)
+}
+
+/// Ctrl+Shift+T (or the button next to the tabs).
+#[tauri::command]
+async fn reopen_tab(app: AppHandle) -> Result<(), String> {
+    reopen_closed_tab(&app)
 }
 
 #[tauri::command]
@@ -759,8 +888,10 @@ fn main() {
             app.manage(AppState { api: tokio::sync::Mutex::new(api), vault, session: Mutex::new(Session::default()), pages: Mutex::new(Pages::default()), inbox: Mutex::new(notify::Inbox::default()) });
 
             let window = WindowBuilder::new(app, "main").title("Super ARTIKA").inner_size(1280.0, 800.0).min_inner_size(900.0, 600.0).maximized(true).build()?;
+            // The shell handles no dropped files. Without this, Windows' file drop handling
+            // takes every drag in the shell and dragging a tab in the tab strip does nothing.
             #[allow(unused_mut)]
-            let mut shell = WebviewBuilder::new("shell", WebviewUrl::App("index.html".into()));
+            let mut shell = WebviewBuilder::new("shell", WebviewUrl::App("index.html".into())).disable_drag_drop_handler();
             #[cfg(windows)]
             {
                 // Same WebView2 user-data folder as the pages: one shared browser process.
@@ -803,6 +934,8 @@ fn main() {
             open_profile,
             show_tab,
             close_tab,
+            reopen_tab,
+            open_in_profile,
             move_tab,
             new_tab,
             cycle_tab,

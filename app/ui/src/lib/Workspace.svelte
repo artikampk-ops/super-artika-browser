@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, errorText, events, pageKey, type DirectoryUser, type IndexEntry, type InboxView, type Notice, type UpdateReady, type PageKind, type PagesView, type SessionView, type Workspace as WorkspaceData } from './api';
+  import { api, errorText, events, pageKey, type DirectoryUser, type DownloadView, type IndexEntry, type InboxView, type Notice, type UpdateReady, type PageKind, type PagesView, type SessionView, type Workspace as WorkspaceData } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Dashboard from './Dashboard.svelte';
   import Home from './Home.svelte';
@@ -29,7 +29,7 @@
 
   type View = 'home' | 'people' | 'profiles' | 'inbox' | 'logins' | 'person';
   let view = $state<View>('home');
-  let pages = $state<PagesView>({ active: null, tabs: [] });
+  let pages = $state<PagesView>({ active: null, tabs: [], can_reopen: false });
   let address: HTMLInputElement | undefined = $state();
   let typed = $state<string | null>(null);
   let inbox = $state<InboxView>({ items: [], counts: {} });
@@ -37,6 +37,14 @@
   let content: HTMLElement | undefined = $state();
   let error = $state<string | null>(null);
   let opening = $state<string | null>(null);
+  // The last downloaded file, shown for a few seconds.
+  let downloaded = $state<DownloadView | null>(null);
+  let downloadTimer: ReturnType<typeof setTimeout> | undefined;
+  function showDownload(d: DownloadView) {
+    downloaded = d;
+    clearTimeout(downloadTimer);
+    downloadTimer = setTimeout(() => (downloaded = null), 8000);
+  }
   // The left bar (as 1.3.x): while a page is shown it hides to a thin edge and slides out
   // when the mouse touches the left edge; the menu button pins it open.
   function loadPinned() {
@@ -160,6 +168,13 @@
     return team ? { kind: team.kind, id: team.profile, name: team.name, ownerName: team.ownerName } : null;
   });
   const addressText = $derived(typed ?? activeTab?.url ?? '');
+  // The signed-in user's other IDs of the shown tab's site, for "Open in another ID".
+  const otherIds = $derived(activeTab && activeTab.owner === me.id ? entries.filter(e => e.kind === activeTab.kind && pageKey(me.id, e.kind, e.id) !== activeTab.key) : []);
+  function openInOther(e: Event & { currentTarget: HTMLSelectElement }) {
+    const pick = otherIds[Number(e.currentTarget.value)];
+    e.currentTarget.value = '';
+    if (pick) void run(() => api.openInProfile(pick.kind, pick.id));
+  }
 
   function tabLabel(t: { title: string; url: string }) {
     const title = t.title.replace(/\s*[/|]\s*(X|Discord)$/i, '').trim();
@@ -272,7 +287,7 @@
     };
     watchRatio();
     reportBounds();
-    const unlisten = [events.pages(v => (pages = v)), events.shortcut(shortcut), events.inbox(v => (inbox = v)), events.updateReady(v => (update = v))];
+    const unlisten = [events.pages(v => (pages = v)), events.shortcut(shortcut), events.inbox(v => (inbox = v)), events.updateReady(v => (update = v)), events.download(showDownload)];
     void api.updateReady().then(v => (update = v));
     void api.inbox().then(v => (inbox = v));
     // The same shortcuts as inside the pages (inject.js), while the shell has the keyboard.
@@ -287,6 +302,7 @@
       if (/^[1-9]$/.test(k)) shortcut(`profile-${k}`);
       else if (k === 'h') shortcut('home');
       else if (k === 'l') focusAddress();
+      else if (k === 't' && e.shiftKey) void run(() => api.reopenTab());
       else if (k === 't' && activeTab) void run(() => api.newTab());
       else if (k === 'w' && activeTab) void run(() => api.closeTab(activeTab.id));
       else if (k === 'Tab' && activeTab) void run(() => api.cycleTab(!e.shiftKey));
@@ -380,6 +396,7 @@
             </div>
           {/each}
           <button class="icon-btn new" onclick={() => run(() => api.newTab())} aria-label="New tab" title="New tab (Ctrl+T)"><Icon name="plus" size={16} /></button>
+          {#if pages.can_reopen}<button class="icon-btn new" onclick={() => run(() => api.reopenTab())} aria-label="Reopen closed tab" title="Reopen the tab you closed last (Ctrl+Shift+T)"><Icon name="back" size={15} /></button>{/if}
         </div>
       {:else}
         <strong class="screen">{view === 'person' && person ? `${displayName(person)}’s profiles` : ({ people: 'People', profiles: 'X profiles', inbox: 'Notifications', logins: 'Saved logins', person: 'Profiles', home: dashboard ? (isAdmin(me.role) ? 'Command Center' : 'Team Dashboard') : 'Home' })[view]}</strong>
@@ -401,6 +418,13 @@
           <button class="zoom-step" onclick={() => run(() => api.zoomPage('in'))} aria-label="Zoom in" title="Zoom in (Ctrl+plus)"><Icon name="plus" size={13} /></button>
         </span>
       {/if}
+      {#if otherIds.length}
+        <select class="other-id" onchange={openInOther} aria-label="Open this page in another ID" title="Open this page in another of your IDs, in a new tab">
+          <option value="" selected>Open in…</option>
+          {#each otherIds as o, i (o.kind + o.id)}<option value={String(i)}>{o.name}</option>{/each}
+        </select>
+      {/if}
+      {#if downloaded}<span class="chip" class:warn={!downloaded.success} title={downloaded.name}>{downloaded.success ? (downloaded.opened ? `Opened ${downloaded.name}` : `Saved ${downloaded.name} to Downloads`) : `Download failed${downloaded.name ? `: ${downloaded.name}` : ''}`}</span>{/if}
       {#if !online}<span class="chip warn">Offline · retrying</span>{/if}
       {#if error}<span class="chip warn" title={error}>{error}</span>{/if}
       {#if update}<button class="btn small primary" disabled={updating} onclick={restartToUpdate} title="Version {update.version} is downloaded. Your tabs come back after the restart.">{updating ? 'Restarting…' : `Restart to update (${update.version})`}</button>{/if}
@@ -467,6 +491,7 @@
   .tab.drop-before { box-shadow: inset 3px 0 0 var(--accent); }
   .tab.drop-after { box-shadow: inset -3px 0 0 var(--accent); }
   .chat-btn { margin-left: 4px; }
+  .other-id { flex: none; height: 30px; max-width: 150px; border: 1px solid var(--line); border-radius: 999px; background: var(--chrome); color: var(--text); padding: 0 10px; font-size: 12px; font-weight: 600; }
   .count { flex: none; min-width: 20px; height: 18px; padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-size: 11px; font-weight: 700; display: grid; place-items: center; }
   .bell { position: relative; }
   .bell.on { color: var(--accent); background: var(--accent-soft); }

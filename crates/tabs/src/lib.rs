@@ -14,6 +14,29 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// X's own pages, which are not someone's handle.
+const X_NOT_A_HANDLE: &[&str] = &["home", "explore", "notifications", "messages", "i", "settings", "search", "compose", "login", "logout", "account", "tos", "privacy", "jobs", "hashtag"];
+
+/// When an agent switches from one X ID to another that has no tab yet, the X post or X
+/// profile page shown now is carried over (so they can follow from the same post with the
+/// next ID). Returns that address, or None for any other page (home, search, settings,
+/// chats, another site): those open the ID's home page as before.
+pub fn x_page_to_carry(address: &str) -> Option<String> {
+    let url = url::Url::parse(address).ok()?;
+    if url.scheme() != "https" || !matches!(url.host_str(), Some("x.com" | "www.x.com" | "mobile.x.com" | "twitter.com" | "www.twitter.com")) {
+        return None;
+    }
+    let parts: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
+    let handle = parts.first()?;
+    let is_handle = handle.len() <= 15 && handle.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !X_NOT_A_HANDLE.contains(&handle.to_ascii_lowercase().as_str());
+    let shape_ok = match parts.as_slice() {
+        [_] => true,
+        [_, "status", post, ..] => post.chars().all(|c| c.is_ascii_digit()),
+        _ => false,
+    };
+    (is_handle && shape_ok).then(|| format!("https://x.com/{}", parts.join("/")))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tab {
     pub id: u64,
@@ -44,6 +67,24 @@ impl Tab {
     }
 }
 
+/// A tab the user closed, kept so Ctrl+Shift+T can bring it back.
+#[derive(Debug, Clone, PartialEq)]
+struct Closed {
+    key: String,
+    kind: String,
+    profile: i64,
+    owner: i64,
+    url: String,
+    title: String,
+    /// The tab it sat after in the strip (reopened there when that tab still exists).
+    after: Option<u64>,
+    /// The tab it was opened from, if any.
+    opener: Option<u64>,
+}
+
+/// How many closed tabs can be reopened.
+const CLOSED_KEPT: usize = 25;
+
 /// What the app must do after a change.
 #[derive(Debug, Default, PartialEq)]
 pub struct Changes {
@@ -61,11 +102,43 @@ pub struct Tabs {
     clock: u64,
     next_id: u64,
     next_label: u64,
+    /// Tabs the user closed, most recent last.
+    closed: Vec<Closed>,
 }
 
 impl Tabs {
     pub fn new(budget: usize) -> Self {
-        Self { tabs: Vec::new(), active: None, budget: budget.max(1), clock: 0, next_id: 1, next_label: 1 }
+        Self { tabs: Vec::new(), active: None, budget: budget.max(1), clock: 0, next_id: 1, next_label: 1, closed: Vec::new() }
+    }
+
+    /// Can a closed tab be brought back (Ctrl+Shift+T)?
+    pub fn can_reopen(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
+    /// Forgets every closed tab that `forget` matches (a profile no longer assigned, a
+    /// deleted user, sign-out), so it can never be reopened. Arguments: key, kind, profile, owner.
+    pub fn forget_closed(&mut self, forget: impl Fn(&str, &str, i64, i64) -> bool) {
+        self.closed.retain(|c| !forget(&c.key, &c.kind, c.profile, c.owner));
+    }
+
+    /// Brings back the most recently closed tab, where it was in the strip, at the address
+    /// it last showed, and shows it. Its profile is still signed in, so it reloads signed in.
+    pub fn reopen_closed(&mut self) -> (Option<u64>, Changes) {
+        let Some(c) = self.closed.pop() else { return (None, Changes::default()) };
+        let id = self.add(&c.key, &c.kind, c.profile, c.owner, &c.url, &c.title);
+        let tab = self.tabs.pop().unwrap();
+        let at = c
+            .after
+            .and_then(|a| self.tabs.iter().position(|t| t.id == a && t.key == c.key))
+            .map(|i| i + 1)
+            .or_else(|| self.tabs.iter().rposition(|t| t.key == c.key).map(|i| i + 1))
+            .unwrap_or(self.tabs.len());
+        self.tabs.insert(at, tab);
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.opener = c.opener.filter(|o| *o != id);
+        }
+        (Some(id), self.show(id))
     }
 
     pub fn all(&self) -> &[Tab] {
@@ -207,7 +280,12 @@ impl Tabs {
     pub fn close(&mut self, id: u64) -> Changes {
         let mut changes = Changes::default();
         let Some(pos) = self.tabs.iter().position(|t| t.id == id) else { return changes };
+        let after = self.tabs[..pos].iter().rev().find(|t| t.key == self.tabs[pos].key).map(|t| t.id);
         let tab = self.tabs.remove(pos);
+        self.closed.push(Closed { key: tab.key.clone(), kind: tab.kind.clone(), profile: tab.profile, owner: tab.owner, url: tab.url.clone(), title: tab.title.clone(), after, opener: tab.opener });
+        if self.closed.len() > CLOSED_KEPT {
+            self.closed.remove(0);
+        }
         if let Some(label) = tab.label {
             changes.close.push(label);
         }
@@ -502,6 +580,90 @@ mod tests {
         assert!(t.get(c).unwrap().live());
         let order: Vec<u64> = t.all().iter().map(|t| t.id).collect();
         assert_eq!(order, vec![a, c, b], "right after the tab it came from");
+    }
+
+    #[test]
+    fn x_posts_and_profiles_carry_over_to_the_next_id() {
+        assert_eq!(x_page_to_carry("https://x.com/someone/status/123456"), Some("https://x.com/someone/status/123456".into()));
+        assert_eq!(x_page_to_carry("https://x.com/someone/status/123456/photo/1?s=20"), Some("https://x.com/someone/status/123456/photo/1".into()));
+        assert_eq!(x_page_to_carry("https://twitter.com/Some_One"), Some("https://x.com/Some_One".into()));
+        assert_eq!(x_page_to_carry("https://x.com/someone/"), Some("https://x.com/someone".into()));
+        for other in [
+            "https://x.com/home",
+            "https://x.com/",
+            "https://x.com/explore",
+            "https://x.com/i/chat",
+            "https://x.com/messages",
+            "https://x.com/settings/account",
+            "https://x.com/search?q=a",
+            "https://x.com/someone/followers",
+            "https://x.com/someone/status/abc",
+            "https://x.com/averyveryverylonghandle",
+            "https://discord.com/channels/@me",
+            "http://x.com/someone",
+            "not an address",
+        ] {
+            assert_eq!(x_page_to_carry(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_closed_tab_comes_back_where_it_was_at_its_last_address() {
+        let mut t = Tabs::new(5);
+        let (a, _) = t.open_profile("x-u1-p1", "x", 1, 1, "https://x.com/home");
+        let (b, _) = t.open("x-u1-p1", "x", 1, 1, "https://x.com/explore");
+        let (c, _) = t.open("x-u1-p1", "x", 1, 1, "https://x.com/notifications");
+        let label_b = t.get(b).unwrap().label.clone().unwrap();
+        assert!(t.update(&label_b, Some("https://x.com/someone/status/9"), Some("Post / X")));
+        assert!(!t.can_reopen());
+        t.close(b);
+        assert!(t.can_reopen());
+        let (back, ch) = t.reopen_closed();
+        let back = back.unwrap();
+        let order: Vec<u64> = t.all().iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![a, back, c], "between the same neighbours");
+        assert_eq!(ch.create.len(), 1);
+        assert_eq!(ch.create[0].2, "https://x.com/someone/status/9");
+        assert_eq!(t.get(back).unwrap().title, "Post / X");
+        assert_eq!(t.active_id(), Some(back));
+        assert!(!t.can_reopen());
+        assert_eq!(t.reopen_closed().0, None);
+    }
+
+    #[test]
+    fn closed_tabs_reopen_newest_first_and_are_capped() {
+        let mut t = Tabs::new(5);
+        t.open_profile("x-u1-p1", "x", 1, 1, "https://x.com/home");
+        let ids: Vec<u64> = (0..30).map(|i| t.open("x-u1-p1", "x", 1, 1, &format!("https://x.com/u{i}")).0).collect();
+        for id in &ids {
+            t.close(*id);
+        }
+        let (first, ch) = t.reopen_closed();
+        assert!(first.is_some());
+        assert_eq!(ch.create[0].2, "https://x.com/u29");
+        let mut reopened = 1;
+        while t.reopen_closed().0.is_some() {
+            reopened += 1;
+        }
+        assert_eq!(reopened, CLOSED_KEPT);
+    }
+
+    #[test]
+    fn signing_out_or_unassigning_forgets_closed_tabs() {
+        let mut t = Tabs::new(5);
+        let (a, _) = t.open_profile("x-u1-p1", "x", 1, 1, "u");
+        let (b, _) = t.open_profile("x-u2-p5", "x", 5, 2, "u");
+        t.close(a);
+        t.close(b);
+        // A profile closed by sign-out or unassignment is not a closed tab.
+        let (c, _) = t.open_profile("x-u1-p3", "x", 3, 1, "u");
+        t.close_where(|tab| tab.id == c);
+        t.forget_closed(|key, _, _, _| key == "x-u1-p1");
+        let (back, ch) = t.reopen_closed();
+        assert_eq!(t.get(back.unwrap()).unwrap().key, "x-u2-p5");
+        assert_eq!(ch.create.len(), 1);
+        t.forget_closed(|_, _, _, _| true);
+        assert!(!t.can_reopen());
     }
 
     #[test]

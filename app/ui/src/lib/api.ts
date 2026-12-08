@@ -122,10 +122,19 @@ export interface ActionResult {
   message?: string | null;
 }
 
+/** A file a page downloaded: opened in its program, or shown in the Downloads folder. */
+export interface DownloadView {
+  name: string;
+  opened: boolean;
+  success: boolean;
+}
+
 export interface PagesView {
   /** The shown tab, or null for Home and the other shell screens. */
   active: number | null;
   tabs: TabView[];
+  /** A closed tab can be brought back (Ctrl+Shift+T). */
+  can_reopen: boolean;
 }
 
 export interface Notice {
@@ -181,6 +190,8 @@ export const api = {
   zoomPage: (direction: 'in' | 'out' | 'reset') => invoke<number>('zoom_page', { direction }).then(() => {}),
   showTab: (id: number) => invoke<void>('show_tab', { id }),
   closeTab: (id: number) => invoke<void>('close_tab', { id }),
+  reopenTab: () => invoke<void>('reopen_tab'),
+  openInProfile: (kind: PageKind, id: number, owner?: number) => invoke<void>('open_in_profile', { kind, id, owner: owner ?? null }),
   moveTab: (id: number, target: number, after: boolean) => invoke<void>('move_tab', { id, target, after }),
   newTab: (url?: string) => invoke<void>('new_tab', { url: url ?? null }),
   cycleTab: (forward: boolean) => invoke<void>('cycle_tab', { forward }),
@@ -223,6 +234,7 @@ export const events = {
   blocked: (fn: (url: string) => void): Promise<UnlistenFn> => listen<string>('blocked', e => fn(e.payload)),
   updateReady: (fn: (v: UpdateReady) => void): Promise<UnlistenFn> => listen<UpdateReady>('update-ready', e => fn(e.payload)),
   transferProgress: (fn: (v: TransferProgress) => void): Promise<UnlistenFn> => listen<TransferProgress>('transfer-progress', e => fn(e.payload)),
+  download: (fn: (v: DownloadView) => void): Promise<UnlistenFn> => listen<DownloadView>('download', e => fn(e.payload)),
   inbox: (fn: (v: InboxView) => void): Promise<UnlistenFn> => listen<InboxView>('inbox', e => fn(e.payload)),
   /** A shortcut pressed inside a page: home, address, profile-1..9. */
   shortcut: (fn: (name: string) => void): Promise<UnlistenFn> => listen<string>('shortcut', e => fn(e.payload)),
