@@ -629,7 +629,10 @@ mod engine {
         let window = app.get_window("main").ok_or("no main window")?;
         std::fs::create_dir_all(&spec.data_dir).map_err(|e| e.to_string())?;
         let (title_events, load_events, popup_events) = (spec.events.clone(), spec.events.clone(), spec.events.clone());
+        // File drops go to the page (X and Discord take files dropped into a chat); with
+        // the handler on, the window swallows them.
         let builder = WebviewBuilder::new(&spec.label, WebviewUrl::External(spec.url.clone()))
+            .disable_drag_drop_handler()
             .data_directory(spec.data_dir.clone())
             .initialization_script(spec.init_script.clone())
             .on_navigation(on_navigation)

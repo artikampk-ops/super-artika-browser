@@ -4,8 +4,9 @@
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
   import MoveDialog from './MoveDialog.svelte';
+  import TextDialog from './TextDialog.svelte';
 
-  // Every X account in one place: who holds it (room, agent), its X and Discord usernames,
+  // Reserve Accounts (Command Center): every X account in one place: who holds it (room, agent), its X username,
   // 2FA, status, active or reserve. Super admins keep the login details here (encrypted
   // on the server, never in the Google Sheet) and see each account's history.
   let { onOpenId }: { onOpenId: (e: IndexEntry) => void | Promise<void> } = $props();
@@ -22,11 +23,12 @@
     | { kind: 'edit'; account: AccountRecord }
     | { kind: 'show'; account: AccountRecord; secrets: AccountSecrets }
     | { kind: 'history'; account: AccountRecord; events: { at: number; actor: string; action: string; details: string }[] }
-    | { kind: 'move'; account: AccountRecord };
+    | { kind: 'move'; account: AccountRecord }
+    | { kind: 'create' };
   let dialog = $state<Dialog | null>(null);
 
   // Edit form
-  let form = $state({ x_username: '', x_password: '', totp: '', removeTotp: false, discord_username: '', discord_password: '', status: 'Working' });
+  let form = $state({ x_username: '', x_password: '', totp: '', removeTotp: false, status: 'Working' });
   let busy = $state(false);
   let formError = $state<string | null>(null);
 
@@ -64,7 +66,7 @@
   }
 
   function openEdit(a: AccountRecord) {
-    form = { x_username: a.x_username, x_password: '', totp: '', removeTotp: false, discord_username: a.discord_username, discord_password: '', status: a.status || 'Working' };
+    form = { x_username: a.x_username, x_password: '', totp: '', removeTotp: false, status: a.status || 'Working' };
     formError = null;
     dialog = { kind: 'edit', account: a };
   }
@@ -75,10 +77,8 @@
     try {
       await api.saveAccount(a.profile_id, {
         x_username: form.x_username.trim(),
-        discord_username: form.discord_username.trim(),
         status: form.status,
         ...(form.x_password ? { x_password: form.x_password } : {}),
-        ...(form.discord_password ? { discord_password: form.discord_password } : {}),
         ...(form.removeTotp ? { totp_secret: '' } : form.totp.trim() ? { totp_secret: form.totp.trim() } : {}),
       });
       done(`Saved the login details of “${a.name}”.`);
@@ -121,8 +121,8 @@
 <section class="accounts">
   <header>
     <div>
-      <h2>Accounts</h2>
-      <p class="muted">{view ? `${counts.active} active · ${counts.reserve} in reserve` : 'Loading…'}</p>
+      <h2>Reserve Accounts</h2>
+      <p class="muted">{view ? `All X IDs: ${counts.active} with agents · ${counts.reserve} in reserve` : 'Loading…'}</p>
     </div>
     {#if view}
       <span class="sheet" class:bad={!!view.sheet.error} title={view.sheet.error || view.sheet.service_account}>
@@ -135,7 +135,7 @@
   </header>
 
   <div class="filters">
-    <label class="search-box"><Icon name="search" size={15} /><input placeholder="Agent name or code, X or Discord username, ID" bind:value={query} /></label>
+    <label class="search-box"><Icon name="search" size={15} /><input placeholder="Agent name or code, X username, ID" bind:value={query} /></label>
     <select bind:value={room} aria-label="Room">
       <option value="">All rooms</option>
       {#each rooms as r (r)}<option value={r}>{r}</option>{/each}
@@ -147,6 +147,7 @@
       <option value="Deleted">Deleted IDs</option>
     </select>
     <button class="icon-btn" title="Refresh" aria-label="Refresh" onclick={load}><Icon name="reload" size={16} /></button>
+    <button class="btn primary" onclick={() => (dialog = { kind: 'create' })}><Icon name="plus" size={16} /> New ID</button>
   </div>
 
   {#if note}<div class="ok-note" role="status">{note}</div>{/if}
@@ -155,7 +156,7 @@
   {#if view}
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Room</th><th>Agent</th><th>ID</th><th>X username</th><th>Discord</th><th>2FA</th><th>Status</th><th>Type</th><th></th></tr></thead>
+        <thead><tr><th>Room</th><th>Agent</th><th>ID</th><th>X username</th><th>2FA</th><th>Status</th><th>Type</th><th></th></tr></thead>
         <tbody>
           {#each rows as a (a.profile_id)}
             <tr class:dim={a.type === 'Deleted'}>
@@ -163,7 +164,6 @@
               <td>{#each a.agents as g (g.user_id)}<div>{g.employee_name || g.username} <span class="muted">{g.username}</span></div>{:else}<span class="muted">–</span>{/each}</td>
               <td class="strong">{a.name}</td>
               <td>{a.x_username ? `@${a.x_username}` : '–'}{#if a.has_x_password}<Icon name="lock" size={12} />{/if}</td>
-              <td>{a.discord_username || '–'}{#if a.has_discord_password}<Icon name="lock" size={12} />{/if}</td>
               <td>{#if a.has_2fa}<span class="chip ok">On</span>{:else}<span class="muted">Off</span>{/if}</td>
               <td><span class="chip" class:warn={a.status !== 'Working'}>{a.status}</span></td>
               <td><span class="chip" class:reserve={a.type === 'Reserve'}>{a.type}</span></td>
@@ -176,7 +176,7 @@
               </div></td>
             </tr>
           {:else}
-            <tr><td colspan="9" class="muted">{query || room || kind ? 'Nothing matches.' : 'No accounts yet.'}</td></tr>
+            <tr><td colspan="8" class="muted">{query || room || kind ? 'Nothing matches.' : 'No accounts yet.'}</td></tr>
           {/each}
         </tbody>
       </table>
@@ -191,8 +191,6 @@
       <div class="two">
         <div class="field"><label for="ac-xu">X username</label><input id="ac-xu" bind:value={form.x_username} maxlength="100" spellcheck="false" /></div>
         <div class="field"><label for="ac-xp">X password</label><input id="ac-xp" type="password" bind:value={form.x_password} maxlength="4096" autocomplete="new-password" placeholder={a.has_x_password ? 'Saved; type to change' : ''} /></div>
-        <div class="field"><label for="ac-du">Discord username</label><input id="ac-du" bind:value={form.discord_username} maxlength="100" spellcheck="false" /></div>
-        <div class="field"><label for="ac-dp">Discord password</label><input id="ac-dp" type="password" bind:value={form.discord_password} maxlength="4096" autocomplete="new-password" placeholder={a.has_discord_password ? 'Saved; type to change' : ''} /></div>
       </div>
       <div class="field">
         <label for="ac-totp">2FA secret (X)</label>
@@ -218,8 +216,8 @@
     <dl class="secrets">
       <dt>X username</dt><dd>{s.x_username || '–'}</dd>
       <dt>X password</dt><dd class="mono">{s.x_password || '–'}</dd>
-      <dt>Discord username</dt><dd>{s.discord_username || '–'}</dd>
-      <dt>Discord password</dt><dd class="mono">{s.discord_password || '–'}</dd>
+      {#if s.discord_username || s.discord_password}<dt>Discord username</dt><dd>{s.discord_username || '–'}</dd>
+      <dt>Discord password</dt><dd class="mono">{s.discord_password || '–'}</dd>{/if}
       <dt>2FA secret</dt><dd class="mono">{s.totp_secret || '–'}</dd>
       {#if s.code}<dt>2FA code now</dt><dd class="mono code">{s.code} <span class="muted">({s.code_seconds}s left)</span></dd>{/if}
     </dl>
@@ -237,6 +235,7 @@
 {:else if dialog?.kind === 'move'}
   {@const a = dialog.account}
   <MoveDialog profile={{ id: a.profile_id, name: a.name, user_ids: a.agents.map(g => g.user_id) }} {users} onClose={() => (dialog = null)} onDone={done} />
+{:else if dialog?.kind === 'create'}  <TextDialog title="New reserve ID" label="ID name" submitLabel="Create" hint="It starts in Reserve Accounts. Save its login with Login, then move it to an agent."    onClose={() => (dialog = null)}    onSubmit={async name => { await api.adminAction({ action: 'profile', name, user_ids: [] }); done(`“${name}” was added to Reserve Accounts.`); }} />
 {/if}
 
 <style>
