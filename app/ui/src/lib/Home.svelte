@@ -1,10 +1,21 @@
 <script lang="ts">
-  import type { IndexEntry, PageKind, SessionView } from './api';
+  import { onMount } from 'svelte';
+  import type { FollowCounts, IndexEntry, PageKind, SessionView } from './api';
   import IdSearch from './IdSearch.svelte';
-  import { pageKey } from './api';
+  import { api, pageKey } from './api';
   import Icon from './Icon.svelte';
 
   let { session, liveKeys, onOpen }: { session: SessionView; liveKeys: string[]; onOpen: (kind: PageKind, id: number) => void } = $props();
+
+  // Your own follows in X through Super ARTIKA (the same count your team leader sees).
+  let follows = $state<FollowCounts | null>(null);
+  const mine = $derived(follows?.members.find(m => m.user_id === session.user.id) ?? { today: 0, total: 0 });
+  onMount(() => {
+    const load = () => api.followCounts().then(f => (follows = f), () => {});
+    void load();
+    const timer = setInterval(load, 15_000);
+    return () => clearInterval(timer);
+  });
 
   let query = $state('');
   const name = $derived(session.user.employee_name || session.user.username);
@@ -27,6 +38,12 @@
       <h1>{greeting}, {name}.</h1>
       <p class="muted">{session.workspace.profiles.length} X {session.workspace.profiles.length === 1 ? 'profile' : 'profiles'} · {discord.length} Discord</p>
     </div>
+    {#if follows}
+      <div class="follows" aria-label="Your following counter">
+        <div class="follow"><span>Following Today</span><strong>{mine.today}</strong></div>
+        <div class="follow"><span>Total Following</span><strong>{mine.total}</strong></div>
+      </div>
+    {/if}
   </header>
   <div class="ids"><IdSearch me={session.user.id} {liveKeys} onOpen={(e: IndexEntry) => onOpen(e.kind, e.profile)} /></div>
 
@@ -66,4 +83,8 @@
   .body span { font-size: 12px; }
   .live { position: absolute; top: 10px; right: 10px; background: var(--accent-soft); color: var(--accent); }
   .empty { margin-top: 40px; text-align: center; }
+  .follows { display: flex; gap: 10px; }
+  .follow { display: grid; gap: 2px; min-width: 130px; padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
+  .follow span { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .follow strong { font-family: var(--disp); font-size: 22px; color: var(--accent); }
 </style>
