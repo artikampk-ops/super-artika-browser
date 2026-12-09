@@ -227,6 +227,12 @@ struct DiscordPayload {
 }
 
 fn install_x(app: &AppHandle, key: &str, payload: XPayload) -> Result<bool, String> {
+    // A saved login sent without a sign-in: kept, and used to sign in to X by itself.
+    if payload.cookies.is_empty() {
+        let login = payload.login.ok_or("The received X sign-in is empty.")?;
+        crate::logins::save_received(app, key, login);
+        return Ok(false);
+    }
     validate(&payload.cookies, "x")?;
     if let Some(login) = payload.login.clone() {
         crate::logins::save_received(app, key, login);
@@ -709,11 +715,21 @@ fn move_blocking(app: &AppHandle, profile: i64, to: Option<i64>, without_sign_in
             }
         }
     }
+    // No live sign-in here, but a saved login: send that, so the agent's PC signs in to X
+    // by itself (with the 2FA code). The login is kept in the central record whatever moves.
+    let mut login_only = false;
+    if payload.is_none() {
+        if let Ok(login) = crate::logins::source_login(app, "x", profile) {
+            payload = Some(serde_json::json!({ "cookies": [], "login": login }));
+            login_only = true;
+        }
+    }
     if payload.is_none() && !without_sign_in {
         return Err("NO_SIGN_IN".into());
     }
-    // 1. The reserve copy first: whatever happens next, the sign-in is kept.
-    if let Some(payload) = &payload {
+    // 1. The reserve copy first: whatever happens next, the sign-in is kept. A login alone
+    // never replaces a reserve copy that has the sign-in itself.
+    if let Some(payload) = payload.as_ref().filter(|_| !login_only) {
         let keys = block(api.reserve_keys(profile)).map_err(describe)?;
         let bundles = encrypt_all(payload, &keys, |device| Context::x(RESERVE_OWNER, profile, device));
         if bundles.is_empty() {
@@ -736,7 +752,7 @@ fn move_blocking(app: &AppHandle, profile: i64, to: Option<i64>, without_sign_in
     }
     let signed_in = payload.is_some();
     let (Some(agent), Some(payload)) = (to, payload) else {
-        return Ok(MoveResult { signed_in, devices: 0, note: None });
+        return Ok(MoveResult { signed_in, devices: 0, note: login_only.then(|| "Moved. Its saved login stays with it.".to_string()) });
     };
     // 4. Deliver to the agent (and their managers and admins).
     let recipients = block(api.session_keys(agent, profile)).map_err(|e| format!("Moved, but the sign-in was not sent yet: {}. It is kept in Reserve; use Send on their page.", describe(e)))?;
