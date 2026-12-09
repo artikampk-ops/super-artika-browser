@@ -3,6 +3,7 @@
  *  - account guard for fetch + XHR (same rules as crates/policy and 1.3.14 account-policy.js);
  *    super_admin is exempt. Navigation is guarded natively as well.
  *  - Notification hook and unread-count scan (inbox comes in M3)
+ *  - following counter: each follow X confirms (friendships/create) is noted as a "follow" event
  *  - "page is always visible" override, as in 1.3.14 site-guard.js
  *  - ARTIKA keyboard shortcuts while the page has focus (Ctrl+T/W/Tab/L/H/1-9, F5), and
  *    zoom: Ctrl+plus/minus/0 and Ctrl+mouse wheel
@@ -93,8 +94,24 @@
     return undefined; // FormData / Blob / stream: unreadable, treated like 1.3.14 does
   };
 
+  // ---- following counter: a follow X confirmed (its own friendships/create call) ----
+  // The followed account's id comes from the request (user_id=…) or X's answer (id_str).
+  const isFollowRequest = (value, method) => {
+    if (!isX || String(method || 'GET').toUpperCase() !== 'POST') return false;
+    try { return /\/1\.1\/friendships\/create\.json$/.test(normPath(value)); } catch { return false; }
+  };
+  const followTarget = body => {
+    try { return typeof body === 'string' ? new URLSearchParams(body).get('user_id') : null; } catch { return null; }
+  };
+  const noteFollow = (target, answer) => {
+    let id = target;
+    if (!id && answer && typeof answer === 'object') id = answer.id_str;
+    if (typeof id === 'string' && /^\d{1,20}$/.test(id)) push('follow', { target: id });
+  };
+
   const nativeFetch = window.fetch;
   window.fetch = function (input, init) {
+    let follow = null;
     try {
       const url = typeof input === 'string' ? input : (input && input.url) || String(input);
       const method = (init && init.method) || (input && input.method) || 'GET';
@@ -110,8 +127,17 @@
           : headers.Authorization || headers.authorization;
         noteAuth(url, auth);
       }
+      if (isFollowRequest(url, method)) follow = { target: followTarget(body) };
     } catch { /* fall through */ }
-    return nativeFetch.apply(this, arguments);
+    const answer = nativeFetch.apply(this, arguments);
+    if (follow) {
+      answer.then(response => {
+        if (!response.ok) return;
+        if (follow.target) return noteFollow(follow.target);
+        response.clone().json().then(json => noteFollow(null, json), () => {});
+      }, () => {});
+    }
+    return answer;
   };
   const open = XMLHttpRequest.prototype.open;
   const send = XMLHttpRequest.prototype.send;
@@ -131,6 +157,18 @@
       setTimeout(() => { try { this.dispatchEvent(new ProgressEvent('error')); } catch { /* ignore */ } }, 0);
       return;
     }
+    try {
+      if (info && isFollowRequest(info.url, info.method)) {
+        const target = followTarget(bodyText(body));
+        this.addEventListener('load', () => {
+          if (this.status < 200 || this.status >= 300) return;
+          if (target) return noteFollow(target);
+          let json = null;
+          try { json = this.responseType === 'json' ? this.response : JSON.parse(this.responseText); } catch { /* no id */ }
+          noteFollow(null, json);
+        });
+      }
+    } catch { /* never stop the request */ }
     return send.apply(this, arguments);
   };
 

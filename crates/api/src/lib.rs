@@ -1,6 +1,7 @@
 //! Client for the ARTIKA control-plane server that 1.3.14 already uses
-//! (`server/artika_admin.py` in artika-control-plane). The server is not changed:
-//! this crate speaks exactly the same endpoints, headers and JSON.
+//! (`server/artika_admin.py` in artika-control-plane). Apart from the following counter
+//! (`/api/app/follows`, `/api/app/follow-counts`), this crate speaks the same endpoints,
+//! headers and JSON.
 //!
 //! Auth headers, as on the server:
 //! - device calls: `Authorization: Device <device token>`
@@ -252,6 +253,42 @@ pub struct OutgoingBundle {
 /// The server accepts at most this many bundles per request.
 pub const MAX_BUNDLES_PER_REQUEST: usize = 100;
 
+/// One follow made in an X profile: `target` is the followed account's numeric id, `at`
+/// seconds since 1970.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct Follow {
+    pub profile_id: i64,
+    pub target: String,
+    pub at: i64,
+}
+
+/// The server accepts at most this many follows per report.
+pub const MAX_FOLLOWS_PER_REQUEST: usize = 100;
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct MemberFollows {
+    pub user_id: i64,
+    pub total: i64,
+    pub today: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct DayFollows {
+    /// "2026-12-09", in the PC's local time.
+    pub day: String,
+    pub count: i64,
+}
+
+/// Follows by the signed-in user's branch (everyone, for admins).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct FollowCounts {
+    pub total: i64,
+    pub today: i64,
+    pub members: Vec<MemberFollows>,
+    /// The last 14 days that had follows, oldest first.
+    pub days: Vec<DayFollows>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Health {
 
@@ -410,6 +447,25 @@ impl Client {
         }
         let list: Users = Self::send(self.app_auth(self.http.get(self.url("/api/app/users")?))?).await?;
         Ok(list.users)
+    }
+
+    /// Reports follows made by the signed-in user (at most [`MAX_FOLLOWS_PER_REQUEST`]).
+    /// Returns how many were new; repeats within a day are not counted again.
+    pub async fn record_follows(&self, follows: &[Follow]) -> Result<i64> {
+        #[derive(Deserialize)]
+        struct Recorded {
+            #[serde(default)]
+            recorded: i64,
+        }
+        let body = serde_json::json!({ "follows": follows });
+        let r: Recorded = Self::send(self.app_auth(self.http.post(self.url("/api/app/follows")?))?.json(&body)).await?;
+        Ok(r.recorded)
+    }
+
+    /// Follow counts for the signed-in user's branch. `utc_offset_minutes` (east of UTC)
+    /// decides where "today" starts.
+    pub async fn follow_counts(&self, utc_offset_minutes: i32) -> Result<FollowCounts> {
+        Self::send(self.app_auth(self.http.get(self.url(&format!("/api/app/follow-counts?tz_offset={utc_offset_minutes}"))?))?).await
     }
 
     /// Users, profiles with their assignments, and Discord accounts. Admins only.

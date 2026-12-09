@@ -27,7 +27,7 @@ const COOKIE_TICKS: u64 = 15;
 /// Every 22 ticks (~90 s): check suspended X profiles.
 const BACKGROUND_TICKS: u64 = 22;
 
-const DRAIN_JS: &str = "(() => { try { return JSON.stringify(window.__artikaSite ? window.__artikaSite.drain().filter(e => e.type === 'notification') : []); } catch (e) { return '[]'; } })()";
+const DRAIN_JS: &str = "(() => { try { return JSON.stringify(window.__artikaSite ? window.__artikaSite.drain().filter(e => e.type === 'notification' || e.type === 'follow') : []); } catch (e) { return '[]'; } })()";
 
 /// The public bearer token x.com's own web client sends with every API call. It names
 /// the web app, not a user; the user is identified by the cookies.
@@ -165,8 +165,13 @@ pub fn title_changed(app: &AppHandle, key: &str, label: &str, title: &str, sibli
     }
 }
 
+/// A page event: a notification, or a follow (for the following counter).
 #[derive(serde::Deserialize)]
 struct PageNotice {
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    target: String,
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -218,6 +223,12 @@ pub fn start(app: AppHandle) {
                         let mut inbox = state.inbox.lock().unwrap();
                         for n in list {
                             let at = if n.at > 0 { n.at } else { now_ms() };
+                            if n.kind == "follow" {
+                                if tab2.kind == "x" {
+                                    crate::follows::note(me, tab2.profile, &n.target, at);
+                                }
+                                continue;
+                            }
                             added |= inbox.add(&tab2.key, &tab2.kind, tab2.profile, tab2.owner, &n.title, &n.body, at);
                         }
                     }

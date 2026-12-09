@@ -9,6 +9,7 @@
 
 #[cfg(windows)]
 mod apps;
+mod follows;
 mod auth;
 mod handover;
 mod idmanager;
@@ -916,6 +917,7 @@ fn main() {
             });
             start_maintenance_check(app.handle().clone());
             notify::start(app.handle().clone());
+            follows::start(app.handle().clone());
             transfer::start(app.handle().clone());
             upkeep::start(app.handle().clone());
             #[cfg(windows)]
@@ -966,7 +968,8 @@ fn main() {
             team::user_workspace,
             team::search_index,
             team::user_action,
-            team::admin_action
+            team::admin_action,
+            follows::follow_counts
         ])
         .run(context)
         .expect("error while running Super ARTIKA");

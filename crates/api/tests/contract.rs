@@ -5,7 +5,7 @@
 //! Needs Python 3. Without it the test is skipped, unless ARTIKA_CONTRACT_REQUIRED=1
 //! (set in CI), in which case it fails.
 
-use artika_api::{AdminAction, ApiError, Client, OutgoingBundle, RegisterRequest, UserAction};
+use artika_api::{AdminAction, ApiError, Client, Follow, MemberFollows, OutgoingBundle, RegisterRequest, UserAction};
 use artika_transfer::{encrypt_for_device, Context, DeviceKey, Envelope};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -286,6 +286,17 @@ async fn team_and_admin_actions() {
         .await
         .unwrap_err();
     assert!(matches!(err, ApiError::Rejected { .. }), "a team lead cannot create a team lead: {err:?}");
+
+    // Following counter: the lead follows from a profile of their team; a repeat and a
+    // profile outside it are not counted. The lead and the admin both see it.
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let follow = |target: &str, profile_id: i64| Follow { profile_id, target: target.into(), at };
+    assert_eq!(lead.record_follows(&[follow("12345", profile_id), follow("12345", profile_id), follow("777", profile_id + 1000)]).await.unwrap(), 1);
+    let counts = lead.follow_counts(300).await.unwrap();
+    assert_eq!((counts.total, counts.today), (1, 1));
+    assert_eq!(counts.members, vec![MemberFollows { user_id: lead_id, total: 1, today: 1 }]);
+    assert_eq!(counts.days.iter().map(|d| d.count).sum::<i64>(), 1);
+    assert_eq!(admin.follow_counts(-300).await.unwrap().today, 1);
 
     // Clean-up actions.
     admin.admin_action(&AdminAction::DeleteDiscordAccount { user_id: employee_id, id: discord_id }).await.unwrap();
