@@ -88,6 +88,8 @@ export interface DirectoryUser {
   maintenance: boolean;
   online: boolean;
   created_at?: string | null;
+  /** Admins only ("" for others). */
+  phone?: string | null;
 }
 
 export interface FollowCounts {
@@ -133,8 +135,8 @@ export interface AdminData {
 }
 
 export type UserAction =
-  | { action: 'create-user'; username: string; employee_name: string; password: string; role: string; parent_id: number | null }
-  | { action: 'update-user'; user_id: number; username: string; employee_name: string; role: string; parent_id: number | null }
+  | { action: 'create-user'; username: string; employee_name: string; password: string; role: string; parent_id: number | null; phone?: string }
+  | { action: 'update-user'; user_id: number; username: string; employee_name: string; role: string; parent_id: number | null; phone?: string }
   | { action: 'delete-user'; user_id: number }
   | { action: 'maintenance'; user_id: number; locked: boolean }
   | { action: 'reset-password'; user_id: number; password: string; current_password?: string | null };
@@ -232,6 +234,8 @@ export const api = {
   inboxClear: () => invoke<void>('inbox_clear'),
   /** Admins: send a profile's sign-in (as stored on this PC) to the person's devices. */
   sendSession: (kind: PageKind, owner: number, profile: number, withLogin = false) => invoke<{ devices: number }>('send_session', { kind, owner, profile, withLogin }),
+  /** Moves an X profile to agent `to` or to Reserve Accounts (`to` null), taking its sign-in along. Rejects with "NO_SIGN_IN" when this PC cannot reach one. */
+  moveProfile: (profile: number, to: number | null, withoutSignIn = false) => invoke<{ signed_in: boolean; devices: number; note?: string | null }>('move_profile', { profile, to, withoutSignIn }),
   /** Signs out, then clears caches and non-X/Discord cookies in every profile. */
   runBooster: () => invoke<{ profiles: number; failed: number; cookies_removed: number }>('run_booster'),
   reportActivity: () => invoke<void>('report_activity'),

@@ -5,6 +5,7 @@
   import LoginDialog from './LoginDialog.svelte';
   import Icon from './Icon.svelte';
   import PersonForm from './PersonForm.svelte';
+  import MoveDialog from './MoveDialog.svelte';
   import TextDialog from './TextDialog.svelte';
   import { byRank, canDelete, canEdit, canManage, displayName, isAdmin, outranks, roleLabel } from './roles';
 
@@ -84,7 +85,8 @@
     | { kind: 'password'; target: DirectoryUser }
     | { kind: 'confirm'; title: string; text: string; label: string; danger: boolean; run: () => Promise<void> }
     | { kind: 'name'; title: string; label: string; value: string; submit: string; run: (v: string) => Promise<void> }
-    | { kind: 'login'; service: PageKind; profile: number; name: string };
+    | { kind: 'login'; service: PageKind; profile: number; name: string }
+    | { kind: 'move'; profile: { id: number; name: string; user_ids: number[] } };
   let dialog = $state<Dialog | null>(null);
 
   const byId = $derived(new Map(people.map(p => [p.id, p])));
@@ -407,6 +409,7 @@
                     <button class="btn small login-btn" class:has={saved.includes(`x-${x.id}`)} title={saved.includes(`x-${x.id}`) ? 'Update the saved X login' : 'Save this profile’s X login'} onclick={() => (dialog = { kind: 'login', service: 'x', profile: x.id, name: x.name })}><Icon name="key" size={14} /> {saved.includes(`x-${x.id}`) ? 'X login saved' : 'Save X login'}</button>
                   {/if}
                   <button class="icon-btn" title="Rename" aria-label="Rename {x.name}" onclick={() => renameProfile(x.id, x.name)}><Icon name="edit" size={15} /></button>
+                  <button class="btn small" title="Move to another agent or to Reserve Accounts, with its sign-in" onclick={() => (dialog = { kind: 'move', profile: { id: x.id, name: x.name, user_ids: [p.id] } })}><Icon name="send" size={14} /> Move</button>
                   <button class="icon-btn" title="Remove from {displayName(p)}" aria-label="Remove {x.name}" onclick={() => unassignProfile(p, x.id, x.name)}><Icon name="trash" size={15} /></button>
                 {/if}
                 <button class="btn small" onclick={() => onOpen('x', x.id, p, ws)}><Icon name="open" size={14} /> Open</button>
@@ -462,6 +465,8 @@
     onSubmit={async password => { await api.userAction({ action: 'reset-password', user_id: target.id, password }); done(`Password reset for ${displayName(target)}.`); }} />
 {:else if dialog?.kind === 'confirm'}
   <ConfirmDialog title={dialog.title} text={dialog.text} confirmLabel={dialog.label} danger={dialog.danger} onConfirm={dialog.run} onClose={() => (dialog = null)} />
+{:else if dialog?.kind === 'move'}
+  <MoveDialog profile={dialog.profile} users={people} onClose={() => (dialog = null)} onDone={async m => { await refreshSelected(); done(m); }} />
 {:else if dialog?.kind === 'login'}
   {@const target = dialog}
   <LoginDialog title="Saved login for {target.name}" onClose={() => (dialog = null)}

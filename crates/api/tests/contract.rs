@@ -206,13 +206,13 @@ async fn team_and_admin_actions() {
 
     // Create a team lead under the owner and an employee under the team lead.
     let lead_id = admin
-        .user_action(&UserAction::CreateUser { username: "contract-lead".into(), employee_name: "Lead One".into(), password: "lead-password-1".into(), role: "team_lead".into(), parent_id: Some(owner.id) })
+        .user_action(&UserAction::CreateUser { username: "contract-lead".into(), employee_name: "Lead One".into(), password: "lead-password-1".into(), role: "team_lead".into(), parent_id: Some(owner.id), phone: None })
         .await
         .unwrap()
         .id
         .expect("new user id");
     let employee_id = admin
-        .user_action(&UserAction::CreateUser { username: "contract-employee".into(), employee_name: "Emp One".into(), password: "employee-password-1".into(), role: "employee".into(), parent_id: Some(lead_id) })
+        .user_action(&UserAction::CreateUser { username: "contract-employee".into(), employee_name: "Emp One".into(), password: "employee-password-1".into(), role: "employee".into(), parent_id: Some(lead_id), phone: None })
         .await
         .unwrap()
         .id
@@ -220,12 +220,12 @@ async fn team_and_admin_actions() {
 
     // The server's rules come back as plain messages.
     let err = admin
-        .user_action(&UserAction::CreateUser { username: "x".into(), employee_name: String::new(), password: "short".into(), role: "employee".into(), parent_id: None })
+        .user_action(&UserAction::CreateUser { username: "x".into(), employee_name: String::new(), password: "short".into(), role: "employee".into(), parent_id: None, phone: None })
         .await
         .unwrap_err();
     assert!(matches!(err, ApiError::Rejected { ref message } if message.contains("Username")), "{err:?}");
     let err = admin
-        .user_action(&UserAction::CreateUser { username: "contract-bad-parent".into(), employee_name: String::new(), password: "password-1234".into(), role: "assistant_team_lead".into(), parent_id: Some(owner.id) })
+        .user_action(&UserAction::CreateUser { username: "contract-bad-parent".into(), employee_name: String::new(), password: "password-1234".into(), role: "assistant_team_lead".into(), parent_id: Some(owner.id), phone: None })
         .await
         .unwrap_err();
     assert!(matches!(err, ApiError::Rejected { .. }) && !err.ends_session(), "{err:?}");
@@ -259,7 +259,7 @@ async fn team_and_admin_actions() {
 
     // Update, lock, reset password.
     admin
-        .user_action(&UserAction::UpdateUser { user_id: employee_id, username: "contract-employee".into(), employee_name: "Emp Renamed".into(), role: "employee".into(), parent_id: Some(lead_id) })
+        .user_action(&UserAction::UpdateUser { user_id: employee_id, username: "contract-employee".into(), employee_name: "Emp Renamed".into(), role: "employee".into(), parent_id: Some(lead_id), phone: None })
         .await
         .unwrap();
     admin.user_action(&UserAction::Maintenance { user_id: employee_id, locked: true }).await.unwrap();
@@ -282,7 +282,7 @@ async fn team_and_admin_actions() {
     assert_eq!(lead.workspace(Some(employee_id)).await.unwrap().profiles.len(), 1);
     assert!(matches!(lead.workspace(Some(owner.id)).await, Err(ApiError::Forbidden { .. })));
     let err = lead
-        .user_action(&UserAction::CreateUser { username: "contract-tl2".into(), employee_name: String::new(), password: "password-1234".into(), role: "team_lead".into(), parent_id: Some(lead_id) })
+        .user_action(&UserAction::CreateUser { username: "contract-tl2".into(), employee_name: String::new(), password: "password-1234".into(), role: "team_lead".into(), parent_id: Some(lead_id), phone: None })
         .await
         .unwrap_err();
     assert!(matches!(err, ApiError::Rejected { .. }), "a team lead cannot create a team lead: {err:?}");
@@ -325,7 +325,7 @@ async fn session_transfer_round_trip() {
     approve(&server.base, &device.id, APP_USER).await;
     let owner = admin.login(APP_USER, APP_PASSWORD).await.unwrap().user;
     let lead = admin
-        .user_action(&UserAction::CreateUser { username: "transfer-lead".into(), employee_name: "Lead".into(), password: "lead-password-1".into(), role: "team_lead".into(), parent_id: Some(owner.id) })
+        .user_action(&UserAction::CreateUser { username: "transfer-lead".into(), employee_name: "Lead".into(), password: "lead-password-1".into(), role: "team_lead".into(), parent_id: Some(owner.id), phone: None })
         .await
         .unwrap()
         .id
@@ -365,4 +365,22 @@ async fn session_transfer_round_trip() {
     let received: Envelope = serde_json::from_value(bundle.envelope.unwrap()).unwrap();
     let opened: serde_json::Value = key.decrypt(&received, &Context::discord(lead, 0, &device.id)).unwrap();
     assert_eq!(opened["type"], "discord-profile-v2");
+
+    // Reserve Accounts: the sign-in kept for admin PCs (owner 0) while nobody has the profile.
+    let keys = admin.reserve_keys(profile).await.unwrap();
+    let me = keys.iter().find(|d| d.device_id == device.id).expect("an admin device keeps reserve sign-ins");
+    let payload = serde_json::json!({ "cookies": [{ "name": "auth_token", "value": "reserve-token", "domain": ".x.com", "path": "/", "secure": true, "httpOnly": true }], "created_at": 2 });
+    let envelope = encrypt_for_device(&payload, &me.public_key, &Context::x(0, profile, &device.id)).unwrap();
+    assert_eq!(admin.save_reserve_bundles(profile, &[OutgoingBundle { device_id: device.id.clone(), envelope: serde_json::to_value(&envelope).unwrap() }]).await.unwrap(), 1);
+    admin.admin_action(&AdminAction::Assign { profile_id: profile, user_ids: vec![] }).await.unwrap();
+    let kept = admin.reserve_bundle(profile).await.unwrap();
+    let kept: Envelope = serde_json::from_value(kept.envelope.expect("the reserve copy")).unwrap();
+    let opened: serde_json::Value = key.decrypt(&kept, &Context::x(0, profile, &device.id)).unwrap();
+    assert_eq!(opened["cookies"][0]["value"], "reserve-token");
+    // Assigned again and delivered: the reserve copy is retired.
+    admin.admin_action(&AdminAction::Assign { profile_id: profile, user_ids: vec![lead] }).await.unwrap();
+    let me = admin.session_keys(lead, profile).await.unwrap().into_iter().find(|d| d.device_id == device.id).unwrap();
+    let envelope = encrypt_for_device(&opened, &me.public_key, &Context::x(lead, profile, &device.id)).unwrap();
+    admin.save_session_bundles(lead, profile, &[OutgoingBundle { device_id: device.id.clone(), envelope: serde_json::to_value(&envelope).unwrap() }]).await.unwrap();
+    assert!(admin.reserve_bundle(profile).await.unwrap().envelope.is_none());
 }

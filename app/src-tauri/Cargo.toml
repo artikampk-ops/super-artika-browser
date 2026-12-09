@@ -1,6 +1,6 @@
 [package]
 name = "super-artika"
-version = "0.11.11"
+version = "0.11.12"
 description = "Super ARTIKA Browser"
 edition = "2021"
 publish = false

@@ -217,6 +217,21 @@ def normalize_employee_name(value: Any) -> str:
     return value.strip()
 
 
+PHONE = re.compile(r"^\+?[0-9][0-9 ()-]{2,30}$")
+
+
+def normalize_phone(value: Any) -> str:
+    """An agent's phone number ("" = none): digits with an optional +, spaces, dashes."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("Phone number must be text")
+    value = value.strip()
+    if value and not PHONE.match(value):
+        raise ValueError("Phone number may hold digits, +, spaces and dashes only")
+    return value
+
+
 def validate_sales_head(username: str, role: str) -> None:
     if role == "sales_head" and username != SALES_HEAD_USERNAME:
         raise ValueError("Sale Head is reserved for ST-001SE01 (Wajahat Hussain)")
@@ -462,6 +477,8 @@ class Store:
             user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
             if "employee_name" not in user_cols:
                 conn.execute("ALTER TABLE users ADD COLUMN employee_name TEXT NOT NULL DEFAULT ''")
+            if "phone" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
             if "maintenance" not in user_cols:
                 conn.execute("ALTER TABLE users ADD COLUMN maintenance INTEGER NOT NULL DEFAULT 0")
             if "password_hash" not in user_cols:
@@ -507,6 +524,15 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS idx_follows_user_time ON follows(user_id, followed_at);
                 CREATE INDEX IF NOT EXISTS idx_follows_repeat ON follows(profile_id, target, followed_at);
+                -- Reserve Accounts: the sign-in of an X profile assigned to nobody, encrypted
+                -- for every admin PC (owner 0 in the envelope context).
+                CREATE TABLE IF NOT EXISTS reserve_bundles (
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                    envelope TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (profile_id, device_id)
+                );
                 """
             )
             conn.execute(
@@ -726,8 +752,10 @@ class Store:
             if not marks:
                 return []
             online = PRESENCE.online()
-            return [dict(row) | {"online": row["id"] in online} for row in conn.execute(
-                f"SELECT id, username, employee_name, role, application_role, parent_id, maintenance, created_at FROM users WHERE id IN ({marks}) ORDER BY role, username",
+            # Phone numbers are for admins (Reserve Accounts assigns by them).
+            sees_phone = session["role"] in {"admin", "super_admin"}
+            return [dict(row) | {"online": row["id"] in online, "phone": row["phone"] if sees_phone else ""} for row in conn.execute(
+                f"SELECT id, username, employee_name, phone, role, application_role, parent_id, maintenance, created_at FROM users WHERE id IN ({marks}) ORDER BY role, username",
                 [row["id"] for row in visible],
             )]
 
@@ -947,7 +975,7 @@ class Store:
                 )]
             online = PRESENCE.online()
             users = [dict(row) | {"online": row["id"] in online} for row in conn.execute(
-                "SELECT id, username, employee_name, role, application_role, parent_id, maintenance, created_at FROM users ORDER BY role, username"
+                "SELECT id, username, employee_name, phone, role, application_role, parent_id, maintenance, created_at FROM users ORDER BY role, username"
             )]
             return {"profiles": profiles, "users": users, "discord_accounts": [dict(account) for account in conn.execute(
                 "SELECT id, user_id, name FROM discord_accounts ORDER BY name, id"
@@ -976,6 +1004,7 @@ class Store:
                 conn.execute("DELETE FROM workspace_session_bundles WHERE device_id = ?", (actor["device_id"],))
                 conn.execute("DELETE FROM discord_session_bundles WHERE device_id = ?", (actor["device_id"],))
                 conn.execute("DELETE FROM discord_profile_bundles WHERE device_id = ?", (actor["device_id"],))
+                conn.execute("DELETE FROM reserve_bundles WHERE device_id = ?", (actor["device_id"],))
             conn.execute("UPDATE devices SET session_public_key = ? WHERE id = ?", (public_key, actor["device_id"]))
             return {"success": True}
 
@@ -1084,6 +1113,8 @@ class Store:
                        envelope = excluded.envelope, updated_at = excluded.updated_at WHERE workspace_session_bundles.envelope <> excluded.envelope""",
                     rows,
                 )
+                # Delivered to an agent: the Reserve Accounts copy is no longer needed.
+                conn.execute("DELETE FROM reserve_bundles WHERE profile_id = ?", (profile_id,))
             return {"success": True, "devices": len(rows)}
 
     def get_session_bundle(
@@ -1131,6 +1162,72 @@ class Store:
                 "updated_at": row["updated_at"],
                 "device_id": actor["device_id"],
             }
+
+    # ---------- Reserve Accounts: X profiles assigned to nobody, sign-in kept for admins ----------
+
+    def reserve_transfer(self, token: str, device_token: str, action: str, profile_id: Any, bundles: Any = None) -> dict[str, Any] | None:
+        """keys: the admin devices a reserve sign-in is encrypted for; save: store it (replacing
+        the previous copy); receive: this device's copy. Admins only (None otherwise).
+
+        The copy is removed when the profile is deleted or its sign-in is next sent to an agent.
+        """
+        try:
+            profile_id = int(profile_id)
+        except (TypeError, ValueError):
+            return {"success": False, "message": "Invalid profile id"}
+        with self.connect() as conn:
+            actor = self._app_actor(conn, token, device_token)
+            if not actor or actor["role"] not in {"admin", "super_admin"}:
+                return None
+            if not conn.execute("SELECT 1 FROM profiles WHERE id = ?", (profile_id,)).fetchone():
+                return {"success": False, "message": "Profile not found"}
+            device_id = conn.execute("SELECT id FROM devices WHERE token = ?", (device_hash(device_token),)).fetchone()["id"]
+            if action == "receive":
+                row = conn.execute(
+                    "SELECT envelope, updated_at FROM reserve_bundles WHERE profile_id = ? AND device_id = ?",
+                    (profile_id, device_id),
+                ).fetchone()
+                if not row:
+                    return {"success": True, "envelope": None}
+                return {"success": True, "envelope": json.loads(row["envelope"]), "updated_at": row["updated_at"], "device_id": device_id}
+            keys = [dict(row) for row in conn.execute(
+                """SELECT DISTINCT d.id AS device_id, d.session_public_key AS public_key
+                     FROM devices d JOIN device_users b ON b.device_id = d.id
+                     JOIN users u ON u.id = b.user_id AND u.role IN ('admin', 'super_admin')
+                    WHERE d.disabled = 0 AND d.session_public_key IS NOT NULL
+                    ORDER BY d.id"""
+            )]
+            if action == "keys":
+                return {"success": True, "devices": keys}
+            if action != "save":
+                return {"success": False, "message": "Unsupported reserve action"}
+            if not isinstance(bundles, list) or not 1 <= len(bundles) <= 100:
+                return {"success": False, "message": "Invalid encrypted session bundle list"}
+            valid_devices = {key["device_id"] for key in keys}
+            version = max(int(time.time() * 1000), conn.execute("SELECT COALESCE(MAX(updated_at),0)+1 FROM reserve_bundles").fetchone()[0])
+            seen: set[str] = set()
+            rows = []
+            for bundle in bundles:
+                if not isinstance(bundle, dict):
+                    return {"success": False, "message": "Invalid encrypted session bundle"}
+                target_device = str(bundle.get("device_id") or "")
+                envelope = bundle.get("envelope")
+                if not isinstance(envelope, dict) or envelope.get("version") != 1 or not all(
+                    isinstance(envelope.get(field), str) for field in ("nonce", "tag", "encryptedKey", "ciphertext")
+                ):
+                    return {"success": False, "message": "Invalid encrypted session envelope"}
+                encoded = json_bytes(envelope).decode("utf-8")
+                if target_device not in valid_devices or target_device in seen or len(encoded) > 256 * 1024:
+                    return {"success": False, "message": "Invalid session recipient or bundle size"}
+                seen.add(target_device)
+                rows.append((profile_id, target_device, encoded, version))
+            with conn:
+                conn.executemany(
+                    """INSERT INTO reserve_bundles(profile_id, device_id, envelope, updated_at) VALUES (?, ?, ?, ?)
+                       ON CONFLICT(profile_id, device_id) DO UPDATE SET envelope = excluded.envelope, updated_at = excluded.updated_at""",
+                    rows,
+                )
+            return {"success": True, "devices": len(rows)}
 
     def discord_transfer(self, token: str, device_token: str, action: str, bundles: Any = None,
                          target_user_id: int | None = None, profile_id: int | None = None):
@@ -1283,6 +1380,7 @@ class Store:
                 if action == "create-user":
                     username = str(payload.get("username", "")).strip()
                     employee_name = normalize_employee_name(payload.get("employee_name", ""))
+                    phone = normalize_phone(payload.get("phone")) if actor["role"] in {"admin", "super_admin"} else ""
                     password = str(payload.get("password", ""))
                     role = str(payload.get("role", "employee"))
                     parent_value = payload.get("parent_id")
@@ -1300,8 +1398,8 @@ class Store:
                     if parent and parent["role"] not in PARENT_ROLES[role]:
                         return {"success": False, "message": "Reports-to role is not valid for this user"}
                     cursor = conn.execute(
-                        "INSERT INTO users (username, employee_name, password_hash, role, application_role, parent_id) VALUES (?, ?, ?, ?, ?, ?)",
-                        (username, employee_name, hash_password(password), role, role, parent_id),
+                        "INSERT INTO users (username, employee_name, phone, password_hash, role, application_role, parent_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (username, employee_name, phone, hash_password(password), role, role, parent_id),
                     )
                     return {"success": True, "id": cursor.lastrowid}
 
@@ -1309,7 +1407,7 @@ class Store:
                 if user_id not in visible_ids:
                     return {"success": False, "message": "User is outside your team"}
                 target = conn.execute(
-                    "SELECT id, username, employee_name, role, parent_id, password_hash FROM users WHERE id = ?", (user_id,)
+                    "SELECT id, username, employee_name, phone, role, parent_id, password_hash FROM users WHERE id = ?", (user_id,)
                 ).fetchone()
                 if not target:
                     return {"success": False, "message": "User not found"}
@@ -1327,6 +1425,9 @@ class Store:
                         return {"success": False, "message": "You cannot change your own role or manager"}
                     username = str(payload.get("username", "")).strip()
                     employee_name = normalize_employee_name(payload.get("employee_name", target["employee_name"]))
+                    phone = target["phone"]
+                    if "phone" in payload and actor["role"] in {"admin", "super_admin"}:
+                        phone = normalize_phone(payload.get("phone"))
                     role = str(payload.get("role", "employee"))
                     parent_value = payload.get("parent_id")
                     if len(username) < 3 or len(username) > 128:
@@ -1345,8 +1446,8 @@ class Store:
                         return {"success": False, "message": "Reports-to user already reports to this user"}
                     with conn:
                         conn.execute(
-                            "UPDATE users SET username = ?, employee_name = ?, role = ?, application_role = ?, parent_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                            (username, employee_name, role, role, parent_id, user_id),
+                            "UPDATE users SET username = ?, employee_name = ?, phone = ?, role = ?, application_role = ?, parent_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                            (username, employee_name, phone, role, role, parent_id, user_id),
                         )
                         conn.execute("UPDATE devices SET username = ? WHERE username = ?", (username, target["username"]))
                     return {"success": True}
@@ -1626,7 +1727,7 @@ class Store:
                 )]
             return {
                 "users": [dict(r) | {"online": r["id"] in PRESENCE.online()} for r in conn.execute(
-                    "SELECT id, username, employee_name, role, application_role, parent_id, maintenance FROM users ORDER BY username"
+                    "SELECT id, username, employee_name, phone, role, application_role, parent_id, maintenance FROM users ORDER BY username"
                 ).fetchall()],
                 "profiles": profiles,
                 "discord_accounts": [dict(account) for account in conn.execute(
@@ -2328,6 +2429,20 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json(HTTPStatus.OK, counts)
             return
+        if path in {"/api/app/reserve-keys", "/api/app/reserve-bundle"}:
+            if not self.is_secure_request():
+                self.send_json(HTTPStatus.UPGRADE_REQUIRED, {"error": "HTTPS is required"})
+                return
+            scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+            action = "keys" if path == "/api/app/reserve-keys" else "receive"
+            result = self.store.reserve_transfer(
+                token, self.headers.get("X-ARTIKA-Device", ""), action, parse_qs(parsed.query).get("profile_id", [""])[-1]
+            ) if scheme == "Bearer" else None
+            if result is None:
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Administrator sign-in required"})
+            else:
+                self.send_json(HTTPStatus.OK if result.get("success") else HTTPStatus.BAD_REQUEST, result)
+            return
         if path == "/api/app/follow-report":
             if not self.is_secure_request():
                 self.send_json(HTTPStatus.UPGRADE_REQUIRED, {"error": "HTTPS is required"})
@@ -2507,6 +2622,19 @@ class Handler(BaseHTTPRequestHandler):
                 target_user_id=user_id, profile_id=profile_id) if scheme == "Bearer" else None
             status = HTTPStatus.FORBIDDEN if result is None else HTTPStatus.OK if result.get("success") else HTTPStatus.BAD_REQUEST
             self.send_json(status, result or {"error": "Administrator sign-in required"})
+            return
+        if path == "/api/app/reserve-bundles":
+            if not self.is_secure_request():
+                self.send_json(HTTPStatus.UPGRADE_REQUIRED, {"error": "HTTPS is required"})
+                return
+            scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+            result = self.store.reserve_transfer(
+                token, self.headers.get("X-ARTIKA-Device", ""), "save", payload.get("profile_id"), payload.get("bundles")
+            ) if scheme == "Bearer" else None
+            if result is None:
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Administrator sign-in required"})
+            else:
+                self.send_json(HTTPStatus.OK if result.get("success") else HTTPStatus.BAD_REQUEST, result)
             return
         if path == "/api/app/session-bundles":
             if not self.is_secure_request():

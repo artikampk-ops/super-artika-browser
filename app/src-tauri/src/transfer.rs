@@ -600,3 +600,152 @@ pub async fn send_all_sessions(app: AppHandle, state: State<'_, AppState>, owner
     });
     rx.await.map_err(|_| "The send stopped.".to_string())
 }
+
+// ---------------- Reserve Accounts (admins) ----------------
+//
+// An X profile assigned to nobody is "in reserve". Its sign-in is kept on the server
+// encrypted for every admin PC (owner 0 in the envelope context). Moving a profile, to
+// the reserve or to an agent, carries the sign-in along so nobody signs in again:
+//   1. take the sign-in this PC can reach: its own copy of the profile (as "Send" does),
+//      else the copy the server holds for this PC (sent earlier, or the reserve copy);
+//   2. store it in the reserve first, so a failure later loses nothing;
+//   3. reassign the profile (the previous agent loses it at once);
+//   4. send it to the new agent's devices (the reserve copy is retired by the server then).
+
+/// The owner number of the reserve in envelope contexts and this PC's profile stores.
+pub(crate) const RESERVE_OWNER: i64 = 0;
+
+#[derive(Clone, Serialize)]
+pub struct MoveResult {
+    /// Whether a sign-in went along.
+    pub signed_in: bool,
+    /// Devices of the new agent (and their managers) that received it.
+    pub devices: usize,
+    /// Something the admin should know (nobody could receive it yet, ...).
+    pub note: Option<String>,
+}
+
+/// The sign-in this PC can reach for X profile `profile`, held by `owners` (or the reserve).
+fn reachable_sign_in(app: &AppHandle, api: &Client, profile: i64, owners: &[i64]) -> Option<serde_json::Value> {
+    let state = app.state::<AppState>();
+    let device = state.session.lock().unwrap().device.as_ref().map(|d| d.id.clone())?;
+    let key = device_key(app).ok()?;
+    let mut holders: Vec<i64> = owners.to_vec();
+    holders.push(RESERVE_OWNER);
+    // The server's copies for this PC (they may carry a saved login too).
+    let mut payload: Option<serde_json::Value> = None;
+    for owner in &holders {
+        let bundle = if *owner == RESERVE_OWNER { block(api.reserve_bundle(profile)) } else { block(api.session_bundle(profile, Some(*owner))) };
+        let Ok(bundle) = bundle else { continue };
+        let Some(envelope) = bundle.envelope.and_then(|e| serde_json::from_value::<Envelope>(e).ok()) else { continue };
+        let device_id = bundle.device_id.unwrap_or_else(|| device.clone());
+        if let Ok(value) = key.decrypt::<serde_json::Value>(&envelope, &Context::x(*owner, profile, &device_id)) {
+            let usable = value.get("cookies").and_then(|c| serde_json::from_value::<Vec<PageCookie>>(c.clone()).ok()).is_some_and(|c| c.iter().any(|c| c.name == "auth_token" && not_expired(c)));
+            if usable {
+                payload = Some(value);
+                break;
+            }
+        }
+    }
+    // This PC's own copy is the freshest (the admin works in it): its cookies win.
+    for owner in &holders {
+        let store = profile_key("x", *owner, profile);
+        let opened = state.pages.lock().unwrap().tabs.all().iter().any(|t| t.key == store);
+        if !opened && !crate::data_dir(app).join("profiles").join(&store).exists() {
+            continue;
+        }
+        let Ok(cookies) = with_profile_page(app, &store, "about:blank", false, |label| Ok(pages::read_cookies(app, label, "https://x.com/"))) else { continue };
+        let cookies: Vec<PageCookie> = cookies.into_iter().filter(|c| belongs(c, "x") && not_expired(c)).collect();
+        if cookies.iter().any(|c| c.name == "auth_token" && !c.value.is_empty()) {
+            let millis = (now_secs() * 1000.0) as i64;
+            let mut value = payload.take().unwrap_or_else(|| serde_json::json!({}));
+            value["cookies"] = serde_json::to_value(cookies).ok()?;
+            value["created_at"] = serde_json::json!(millis);
+            return Some(value);
+        }
+    }
+    payload
+}
+
+/// Encrypts `payload` for every device in `recipients`; a device whose key can't be used is left out.
+fn encrypt_all(payload: &serde_json::Value, recipients: &[artika_api::RecipientKey], context: impl Fn(&str) -> Context) -> Vec<OutgoingBundle> {
+    recipients
+        .iter()
+        .filter_map(|device| match encrypt_for_device(payload, &device.public_key, &context(&device.device_id)) {
+            Ok(envelope) => serde_json::to_value(envelope).ok().map(|envelope| OutgoingBundle { device_id: device.device_id.clone(), envelope }),
+            Err(e) => {
+                eprintln!("Sign-in not sent to {}: {e}", device.device_id);
+                None
+            }
+        })
+        .collect()
+}
+
+fn move_blocking(app: &AppHandle, profile: i64, to: Option<i64>, without_sign_in: bool) -> Result<MoveResult, String> {
+    let is_admin = app.state::<AppState>().session.lock().unwrap().current.as_ref().is_some_and(|c| matches!(c.user.role.as_str(), "admin" | "super_admin"));
+    if !is_admin {
+        return Err("Only an admin can move accounts.".into());
+    }
+    let api = client(app);
+    let data = block(api.admin_data()).map_err(describe)?;
+    let current = data.profiles.iter().find(|p| p.id == profile).ok_or("This profile no longer exists.")?;
+    if let Some(agent) = to {
+        if !data.users.iter().any(|u| u.id == agent) {
+            return Err("That person no longer exists.".into());
+        }
+        if current.user_ids == [agent] {
+            return Ok(MoveResult { signed_in: false, devices: 0, note: Some("It is already with this person.".into()) });
+        }
+    } else if current.user_ids.is_empty() {
+        return Ok(MoveResult { signed_in: false, devices: 0, note: Some("It is already in Reserve Accounts.".into()) });
+    }
+    let payload = reachable_sign_in(app, &api, profile, &current.user_ids);
+    if payload.is_none() && !without_sign_in {
+        return Err("NO_SIGN_IN".into());
+    }
+    // 1. The reserve copy first: whatever happens next, the sign-in is kept.
+    if let Some(payload) = &payload {
+        let keys = block(api.reserve_keys(profile)).map_err(describe)?;
+        let bundles = encrypt_all(payload, &keys, |device| Context::x(RESERVE_OWNER, profile, device));
+        if bundles.is_empty() {
+            return Err("No admin PC could keep the sign-in; nothing was moved.".into());
+        }
+        for batch in bundles.chunks(MAX_BUNDLES_PER_REQUEST) {
+            block(api.save_reserve_bundles(profile, batch)).map_err(describe)?;
+        }
+    }
+    // 2. Reassign: the previous agent loses it now.
+    block(api.admin_action(&artika_api::AdminAction::Assign { profile_id: profile, user_ids: to.into_iter().collect() })).map_err(describe)?;
+    // 3. This PC keeps a working copy under the new owner, so "Send" works from here later.
+    let holder = to.unwrap_or(RESERVE_OWNER);
+    if let Some(payload) = &payload {
+        if let Ok(x) = serde_json::from_value::<XPayload>(payload.clone()) {
+            if let Err(e) = install_x(app, &profile_key("x", holder, profile), x) {
+                eprintln!("reserve: local copy not installed: {e}");
+            }
+        }
+    }
+    let signed_in = payload.is_some();
+    let (Some(agent), Some(payload)) = (to, payload) else {
+        return Ok(MoveResult { signed_in, devices: 0, note: None });
+    };
+    // 4. Deliver to the agent (and their managers and admins).
+    let recipients = block(api.session_keys(agent, profile)).map_err(|e| format!("Moved, but the sign-in was not sent yet: {}. It is kept in Reserve; use Send on their page.", describe(e)))?;
+    let bundles = encrypt_all(&payload, &recipients, |device| Context::x(agent, profile, device));
+    let mut devices = 0;
+    for batch in bundles.chunks(MAX_BUNDLES_PER_REQUEST) {
+        devices += block(api.save_session_bundles(agent, profile, batch)).map_err(|e| format!("Moved, but the sign-in was not sent yet: {}. It is kept in Reserve; use Send on their page.", describe(e)))?;
+    }
+    let note = (devices == 0).then(|| "Moved. They have not signed in to ARTIKA on a PC yet; use Send on their page once they have.".to_string());
+    Ok(MoveResult { signed_in: true, devices, note })
+}
+
+/// Moves X profile `profile` to agent `to`, or to Reserve Accounts (`to` = None), taking
+/// its sign-in along. Fails with "NO_SIGN_IN" when this PC can't reach a sign-in for it
+/// (call again with `without_sign_in` to move it anyway).
+#[tauri::command]
+pub async fn move_profile(app: AppHandle, profile: i64, to: Option<i64>, without_sign_in: Option<bool>) -> Result<MoveResult, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || drop(tx.send(move_blocking(&app, profile, to, without_sign_in.unwrap_or(false)))));
+    rx.await.map_err(|_| "The move stopped.".to_string())?
+}
