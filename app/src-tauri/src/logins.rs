@@ -1,20 +1,30 @@
-//! Saved logins (as 1.3.14), kept only in this PC's encrypted vault.
+//! Saved logins.
 //!
-//! - Source logins: a super admin saves the X/Discord username and password of a profile,
-//!   and may send them along with that profile's sign-in.
+//! - Account logins (X): kept centrally on the server, encrypted (Accounts panel; super
+//!   admins save and use them from any PC). Older saved logins are uploaded from this
+//!   PC's vault once.
+//! - Source logins (Discord, and X as before): a super admin's saved username and
+//!   password, kept in this PC's encrypted vault, sent along with a profile's sign-in.
 //! - Received logins: arrive with a sign-in. When the profile is signed out and its login
-//!   page is shown, the page fills the form itself (inject.js).
+//!   page is shown, the page fills the form itself (inject.js), including X's 2FA code,
+//!   computed here from the 2FA secret (TOTP, as authenticator apps do).
 
 use crate::{pages, AppState};
+use artika_api::{AccountEvent, AccountSecrets, AccountsView, Client};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Login {
     pub username: String,
     pub password: String,
+    /// The 2FA (TOTP) secret, when the account has 2FA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<String>,
 }
 
 impl Login {
@@ -23,8 +33,57 @@ impl Login {
         if username.is_empty() || username.len() > 512 || self.password.is_empty() || self.password.len() > 4096 {
             return Err("Enter a username and password.".into());
         }
-        Ok(Login { username, password: self.password })
+        let totp = self.totp.map(|t| normalize_secret(&t)).filter(|t| !t.is_empty());
+        if totp.as_deref().is_some_and(|t| base32_decode(t).is_none()) {
+            return Err("The 2FA secret must be the setup key X shows (letters A-Z and digits 2-7).".into());
+        }
+        Ok(Login { username, password: self.password, totp })
     }
+}
+
+// ---------------- 2FA codes (RFC 6238 TOTP: HMAC-SHA1, 30 s, 6 digits) ----------------
+
+fn normalize_secret(secret: &str) -> String {
+    secret.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>().to_ascii_uppercase()
+}
+
+fn base32_decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    if text.len() < 16 {
+        return None;
+    }
+    let (mut bits, mut value, mut out) = (0u32, 0u32, Vec::new());
+    for c in text.bytes() {
+        let digit = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'2'..=b'7' => c - b'2' + 26,
+            _ => return None,
+        };
+        value = (value << 5) | u32::from(digit);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((value >> bits) as u8);
+            value &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn totp_at(key: &[u8], unix_seconds: u64) -> String {
+    let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(&(unix_seconds / 30).to_be_bytes());
+    let hash = mac.finalize().into_bytes();
+    let offset = (hash[19] & 0x0f) as usize;
+    let code = u32::from_be_bytes([hash[offset] & 0x7f, hash[offset + 1], hash[offset + 2], hash[offset + 3]]) % 1_000_000;
+    format!("{code:06}")
+}
+
+/// The current 2FA code for `secret`, and the seconds it stays valid.
+pub fn totp_now(secret: &str) -> Option<(String, u64)> {
+    let key = base32_decode(&normalize_secret(secret))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some((totp_at(&key, now), 30 - now % 30))
 }
 
 type Logins = HashMap<String, Login>;
@@ -61,10 +120,44 @@ fn valid_service(service: &str, profile: i64) -> Result<(), String> {
     Ok(())
 }
 
-/// The source login of a profile, for sending (super admins only).
+fn client(app: &AppHandle) -> Client {
+    tauri::async_runtime::block_on(app.state::<AppState>().api.lock()).clone()
+}
+
+fn describe(e: artika_api::ApiError) -> String {
+    match e {
+        artika_api::ApiError::Rejected { message } | artika_api::ApiError::Forbidden { message } => message,
+        artika_api::ApiError::Network(_) => "Can't reach the ARTIKA server.".into(),
+        other => other.to_string(),
+    }
+}
+
+/// The central-record fields of a saved X login. A login saved without a 2FA secret
+/// leaves the stored one as it is (it is removed in the Accounts panel).
+fn login_changes(login: &Login) -> serde_json::Value {
+    let mut changes = serde_json::json!({ "x_username": login.username, "x_password": login.password });
+    if let Some(totp) = &login.totp {
+        changes["totp_secret"] = totp.clone().into();
+    }
+    changes
+}
+
+/// The central X login of a profile as a Login, if one with a password is saved.
+fn central_login(secrets: AccountSecrets) -> Option<Login> {
+    Login { username: secrets.x_username, password: secrets.x_password, totp: Some(secrets.totp_secret) }.checked().ok()
+}
+
+/// The source login of a profile, for sending (super admins only): the central account
+/// login for X, else the one saved on this PC. Call from a plain thread (it may wait for
+/// the server).
 pub fn source_login(app: &AppHandle, service: &str, profile: i64) -> Result<Login, String> {
     let state = app.state::<AppState>();
     let me = super_admin(&state)?;
+    if service == "x" {
+        if let Some(login) = tauri::async_runtime::block_on(client(app).reveal_account(profile, "send")).ok().and_then(central_login) {
+            return Ok(login);
+        }
+    }
     let logins: Logins = state.vault.get(&source_record(me)).ok().flatten().unwrap_or_default();
     logins.get(&source_key(service, profile)).cloned().ok_or_else(|| "Save the login for this profile first.".to_string())
 }
@@ -108,11 +201,17 @@ pub fn reveal_saved_login(state: State<'_, AppState>, service: String, profile: 
     logins.get(&source_key(&service, profile)).map(|l| l.password.clone()).ok_or_else(|| "This saved login no longer exists.".into())
 }
 
+/// Saves a login on this PC and, for X, in the central account record too.
 #[tauri::command]
-pub fn save_login(state: State<'_, AppState>, service: String, profile: i64, username: String, password: String) -> Result<(), String> {
+pub async fn save_login(state: State<'_, AppState>, service: String, profile: i64, username: String, password: String, totp: Option<String>) -> Result<(), String> {
     let me = super_admin(&state)?;
     valid_service(&service, profile)?;
-    let login = Login { username, password }.checked()?;
+    let login = Login { username, password, totp }.checked()?;
+    if service == "x" {
+        let api = state.api.lock().await.clone();
+        let changes = login_changes(&login);
+        api.save_account(profile, &changes).await.map_err(describe)?;
+    }
     let mut logins: Logins = state.vault.get(&source_record(me)).ok().flatten().unwrap_or_default();
     logins.insert(source_key(&service, profile), login);
     state.vault.put(&source_record(me), &logins).map_err(|e| e.to_string())
@@ -126,6 +225,113 @@ pub fn forget_login(state: State<'_, AppState>, service: String, profile: i64) -
     state.vault.put(&source_record(me), &logins).map_err(|e| e.to_string())
 }
 
+// ---------------- the central Accounts panel ----------------
+
+#[tauri::command]
+pub async fn accounts(state: State<'_, AppState>) -> Result<AccountsView, String> {
+    let api = state.api.lock().await.clone();
+    api.accounts().await.map_err(describe)
+}
+
+#[tauri::command]
+pub async fn account_history(state: State<'_, AppState>, profile: i64) -> Result<Vec<AccountEvent>, String> {
+    let api = state.api.lock().await.clone();
+    api.account_history(profile).await.map_err(describe)
+}
+
+/// Saves an account's details centrally (super admins); a field left out is kept. The
+/// X login is also kept on this PC, as "Save login" does.
+#[tauri::command]
+pub async fn save_account(state: State<'_, AppState>, profile: i64, changes: serde_json::Value) -> Result<(), String> {
+    let me = super_admin(&state)?;
+    if !changes.is_object() {
+        return Err("Nothing to save.".into());
+    }
+    let api = state.api.lock().await.clone();
+    api.save_account(profile, &changes).await.map_err(describe)?;
+    CENTRAL.lock().unwrap().get_or_insert_with(HashMap::new).remove(&profile);
+    if let Ok(secrets) = api.reveal_account(profile, "silent").await {
+        let mut logins: Logins = state.vault.get(&source_record(me)).ok().flatten().unwrap_or_default();
+        match central_login(secrets) {
+            Some(login) => logins.insert(source_key("x", profile), login),
+            None => logins.remove(&source_key("x", profile)),
+        };
+        let _ = state.vault.put(&source_record(me), &logins);
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct Revealed {
+    #[serde(flatten)]
+    pub secrets: AccountSecrets,
+    /// The current 2FA code and the seconds it stays valid.
+    pub code: Option<String>,
+    pub code_seconds: Option<u64>,
+}
+
+#[tauri::command]
+pub async fn reveal_account(state: State<'_, AppState>, profile: i64) -> Result<Revealed, String> {
+    super_admin(&state)?;
+    let api = state.api.lock().await.clone();
+    let secrets = api.reveal_account(profile, "view").await.map_err(describe)?;
+    let code = totp_now(&secrets.totp_secret);
+    Ok(Revealed { code: code.as_ref().map(|c| c.0.clone()), code_seconds: code.map(|c| c.1), secrets })
+}
+
+/// Uploads this PC's saved X logins to the central records once (super admins), for
+/// accounts that have none there yet.
+pub fn upload_local_once(app: &AppHandle, me: i64, role: &str) {
+    if role != "super_admin" {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let mark = format!("logins-central-u{me}");
+        if state.vault.get::<serde_json::Value>(&mark).ok().flatten().is_some() {
+            return;
+        }
+        let api = client(&app);
+        let Ok(view) = tauri::async_runtime::block_on(api.accounts()) else { return };
+        let logins: Logins = state.vault.get(&source_record(me)).ok().flatten().unwrap_or_default();
+        let mut uploaded = 0;
+        for account in view.accounts.iter().filter(|a| a.kind != "Deleted" && !a.has_x_password) {
+            let Some(login) = logins.get(&source_key("x", account.profile_id)) else { continue };
+            let changes = login_changes(&login);
+            if tauri::async_runtime::block_on(api.save_account(account.profile_id, &changes)).is_ok() {
+                uploaded += 1;
+            }
+        }
+        let _ = state.vault.put(&mark, &serde_json::json!({ "uploaded": uploaded, "at": crate::notify::now_ms() }));
+    });
+}
+
+// ---------------- filling the login form ----------------
+
+/// Central X logins a super admin's PC uses to sign in to an opened account ("Open"),
+/// fetched in the background and kept 10 minutes.
+static CENTRAL: Mutex<Option<HashMap<i64, (Option<Login>, Instant)>>> = Mutex::new(None);
+static FETCHING: Mutex<Option<std::collections::HashSet<i64>>> = Mutex::new(None);
+
+fn central_for_open(app: &AppHandle, profile: i64) -> Option<Login> {
+    if let Some((login, at)) = CENTRAL.lock().unwrap().get_or_insert_with(HashMap::new).get(&profile) {
+        if at.elapsed() < Duration::from_secs(600) {
+            return login.clone();
+        }
+    }
+    if !FETCHING.lock().unwrap().get_or_insert_with(Default::default).insert(profile) {
+        return None;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let login = tauri::async_runtime::block_on(client(&app).reveal_account(profile, "open")).ok().and_then(central_login);
+        CENTRAL.lock().unwrap().get_or_insert_with(HashMap::new).insert(profile, (login, Instant::now()));
+        FETCHING.lock().unwrap().get_or_insert_with(Default::default).remove(&profile);
+    });
+    None
+}
+
 /// Login pages: 1.3.14's, plus where X sends signed-out users today (its start page and
 /// /i/jf/onboarding/web). The page itself only fills a visible login form.
 fn is_login_page(kind: &str, url: &str) -> bool {
@@ -136,28 +342,69 @@ fn is_login_page(kind: &str, url: &str) -> bool {
     }
 }
 
-/// Called every few seconds: when the shown tab of one of the user's own profiles is on
-/// its login page and a received login exists, hand it to the page, which fills the form
-/// once per step (inject.js `provideLogin`).
+/// Called every few seconds: when the shown tab is on its login page and a login is
+/// known for it (received with a sign-in for the user's own profile; for a super admin,
+/// also the central account login of any X profile they open), hand it to the page,
+/// which fills the form once per step (inject.js `provideLogin`), and X's 2FA code.
 pub fn offer_autofill(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let Some(me) = state.session.lock().unwrap().current.as_ref().map(|c| c.user.id) else { return };
+    let Some((me, role)) = state.session.lock().unwrap().current.as_ref().map(|c| (c.user.id, c.user.role.clone())) else { return };
     let Some(tab) = state.pages.lock().unwrap().tabs.active().cloned() else { return };
     let Some(label) = tab.label.clone() else { return };
-    if tab.owner != me || !is_login_page(&tab.kind, &tab.url) {
+    if !is_login_page(&tab.kind, &tab.url) {
         return;
     }
-    let logins: Logins = state.vault.get(&received_record(me)).ok().flatten().unwrap_or_default();
-    let Some(login) = logins.get(&tab.key) else { return };
+    let received: Option<Login> = if tab.owner == me {
+        let logins: Logins = state.vault.get(&received_record(me)).ok().flatten().unwrap_or_default();
+        logins.get(&tab.key).cloned()
+    } else {
+        None
+    };
+    let login = match received {
+        Some(login) => login,
+        None if role == "super_admin" && tab.kind == "x" => match central_for_open(app, tab.profile) {
+            Some(login) => login,
+            None => return,
+        },
+        None => return,
+    };
+    let code = login.totp.as_deref().and_then(totp_now).map(|c| c.0).unwrap_or_default();
     let js = format!(
-        "(() => {{ try {{ return String(window.__artikaSite && window.__artikaSite.provideLogin({}, {}, {})); }} catch (e) {{ return 'no'; }} }})()",
+        "(() => {{ try {{ return String(window.__artikaSite && window.__artikaSite.provideLogin({}, {}, {}, {})); }} catch (e) {{ return 'no'; }} }})()",
         serde_json::to_string(&tab.kind).unwrap(),
         serde_json::to_string(&login.username).unwrap(),
-        serde_json::to_string(&login.password).unwrap()
+        serde_json::to_string(&login.password).unwrap(),
+        serde_json::to_string(&code).unwrap()
     );
     let (tx, rx) = std::sync::mpsc::channel();
     pages::run_script(app, &label, &js, move |r| drop(tx.send(r)));
     let _ = rx.recv_timeout(Duration::from_secs(3));
+}
+
+#[cfg(test)]
+mod totp_tests {
+    use super::*;
+
+    #[test]
+    fn matches_rfc_6238() {
+        // RFC 6238 SHA-1 vectors (the last 6 of its 8 digits); key "12345678901234567890".
+        let key = base32_decode("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").unwrap();
+        assert_eq!(key, b"12345678901234567890");
+        assert_eq!(totp_at(&key, 59), "287082");
+        assert_eq!(totp_at(&key, 1111111109), "081804");
+        assert_eq!(totp_at(&key, 2000000000), "279037");
+    }
+
+    #[test]
+    fn secrets_are_normalized_and_checked() {
+        let login = Login { username: "a".into(), password: "b".into(), totp: Some("gezd gnbv gy3t qojq".into()) }.checked().unwrap();
+        assert_eq!(login.totp.as_deref(), Some("GEZDGNBVGY3TQOJQ"));
+        assert!(Login { username: "a".into(), password: "b".into(), totp: Some("123456".into()) }.checked().is_err());
+        assert_eq!(Login { username: "a".into(), password: "b".into(), totp: Some(String::new()) }.checked().unwrap().totp, None);
+        // Older stored logins without the field still load.
+        let old: Login = serde_json::from_str(r#"{"username":"a","password":"b"}"#).unwrap();
+        assert_eq!(old.totp, None);
+    }
 }
 
 // ---------------- saved logins from ARTIKA 1.3.x ----------------

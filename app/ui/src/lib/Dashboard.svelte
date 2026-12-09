@@ -8,6 +8,7 @@
   import PersonForm from './PersonForm.svelte';
   import Profiles from './Profiles.svelte';
   import ReserveAccounts from './ReserveAccounts.svelte';
+  import AccountsPanel from './AccountsPanel.svelte';
   import SavedLogins from './SavedLogins.svelte';
   import TextDialog from './TextDialog.svelte';
   import { byRank, canDelete, canEdit, canManage, displayName, isAdmin, outranks, roleLabel } from './roles';
@@ -24,7 +25,7 @@
   const superAdmin = $derived(me.role === 'super_admin');
   const title = $derived(admin ? 'Command Center' : me.role === 'sales_head' ? 'Sale Head Dashboard' : me.role === 'team_lead' ? 'Team Dashboard' : 'Assistant Dashboard');
 
-  type Tab = 'users' | 'hierarchy' | 'following' | 'profiles' | 'reserve' | 'logins';
+  type Tab = 'users' | 'hierarchy' | 'following' | 'accounts' | 'profiles' | 'reserve' | 'logins';
   let tab = $state<Tab>('users');
   let people = $state<DirectoryUser[]>([]);
   // Following counter: follows made in X through Super ARTIKA by the team (everyone, for admins).
@@ -231,6 +232,7 @@
           <button class:on={tab === 'users'} onclick={() => (tab = 'users')}>User Management</button>
           <button class:on={tab === 'hierarchy'} onclick={() => (tab = 'hierarchy')}>Hierarchy View</button>
           <button class:on={tab === 'following'} onclick={() => (tab = 'following')}>Following Calendar</button>
+          {#if admin}<button class:on={tab === 'accounts'} onclick={() => (tab = 'accounts')}>Accounts</button>{/if}
           {#if admin}<button class:on={tab === 'profiles'} onclick={() => (tab = 'profiles')}>X Profiles</button>{/if}
           {#if admin}<button class:on={tab === 'reserve'} onclick={() => (tab = 'reserve')}>Reserve Accounts</button>{/if}
           {#if superAdmin}<button class:on={tab === 'logins'} onclick={() => (tab = 'logins')}>Saved Logins</button>{/if}
@@ -280,6 +282,8 @@
         <FollowReport days={followDays} />
       {:else if tab === 'profiles' && admin}
         <div class="embedded"><Profiles /></div>
+      {:else if tab === 'accounts' && admin}
+        <AccountsPanel {onOpenId} />
       {:else if tab === 'reserve' && admin}
         <div class="embedded"><ReserveAccounts /></div>
       {:else if tab === 'logins' && superAdmin}

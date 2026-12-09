@@ -271,6 +271,96 @@ pub struct OutgoingBundle {
     pub envelope: serde_json::Value,
 }
 
+
+/// An agent holding an account (`/api/app/accounts`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct AccountAgent {
+    pub user_id: i64,
+    pub username: String,
+    #[serde(default)]
+    pub employee_name: String,
+    /// "ST-001" for ST-001SE01; "" when the username has none.
+    #[serde(default)]
+    pub room: String,
+}
+
+/// The central record of one X profile; secrets are only flagged here.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct AccountRecord {
+    pub profile_id: i64,
+    pub name: String,
+    /// "Active", "Reserve" or "Deleted".
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub agents: Vec<AccountAgent>,
+    #[serde(default)]
+    pub x_username: String,
+    #[serde(default)]
+    pub discord_username: String,
+    #[serde(default)]
+    pub has_x_password: bool,
+    #[serde(default)]
+    pub has_discord_password: bool,
+    #[serde(default)]
+    pub has_2fa: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// The Google Sheet link as the server reports it.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct SheetStatus {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub service_account: String,
+    #[serde(default)]
+    pub last_sync: i64,
+    #[serde(default)]
+    pub rows: i64,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct AccountsView {
+    pub accounts: Vec<AccountRecord>,
+    #[serde(default)]
+    pub statuses: Vec<String>,
+    /// Super admins edit and reveal; admins only look.
+    #[serde(default)]
+    pub can_edit: bool,
+    #[serde(default)]
+    pub sheet: SheetStatus,
+}
+
+/// An account's login details (super admins only).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct AccountSecrets {
+    #[serde(default)]
+    pub x_username: String,
+    #[serde(default)]
+    pub discord_username: String,
+    #[serde(default)]
+    pub x_password: String,
+    #[serde(default)]
+    pub discord_password: String,
+    #[serde(default)]
+    pub totp_secret: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct AccountEvent {
+    pub at: i64,
+    #[serde(default)]
+    pub actor: String,
+    pub action: String,
+    #[serde(default)]
+    pub details: String,
+}
 /// The server accepts at most this many bundles per request.
 pub const MAX_BUNDLES_PER_REQUEST: usize = 100;
 
@@ -606,6 +696,40 @@ impl Client {
             return Err(ApiError::Rejected { message: saved.message.unwrap_or_else(|| "The server refused the session".into()) });
         }
         Ok(saved.devices)
+    }
+
+    /// Every account record, active, reserve and deleted (admins only).
+    pub async fn accounts(&self) -> Result<AccountsView> {
+        Self::send(self.app_auth(self.http.get(self.url("/api/app/accounts")?))?).await
+    }
+
+    /// What happened to an account, newest first.
+    pub async fn account_history(&self, profile_id: i64) -> Result<Vec<AccountEvent>> {
+        #[derive(Deserialize)]
+        struct History {
+            #[serde(default)]
+            history: Vec<AccountEvent>,
+        }
+        let history: History = Self::send(self.app_auth(self.http.get(self.url(&format!("/api/app/account-history?profile_id={profile_id}"))?))?).await?;
+        Ok(history.history)
+    }
+
+    /// Saves an account's login details (super admins). `changes` holds the fields to
+    /// change: x_username, x_password, discord_username, discord_password, totp_secret,
+    /// status; a field left out is kept, "" clears it.
+    pub async fn save_account(&self, profile_id: i64, changes: &serde_json::Value) -> Result<()> {
+        let mut body = changes.clone();
+        body["action"] = "save".into();
+        body["profile_id"] = profile_id.into();
+        let result: ActionResult = Self::send(self.app_auth(self.http.post(self.url("/api/app/accounts")?))?.json(&body)).await?;
+        Self::checked(Ok(result)).map(|_| ())
+    }
+
+    /// An account's login details (super admins). `purpose` ("view", "send", "open") is
+    /// recorded in its history.
+    pub async fn reveal_account(&self, profile_id: i64, purpose: &str) -> Result<AccountSecrets> {
+        let body = serde_json::json!({ "action": "reveal", "profile_id": profile_id, "purpose": purpose });
+        Self::send(self.app_auth(self.http.post(self.url("/api/app/accounts")?))?.json(&body)).await
     }
 
     /// Admin devices a Reserve Accounts sign-in is encrypted for (admins only).

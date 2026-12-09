@@ -118,8 +118,8 @@
 
 {#if editing}
   {@const l = editing}
-  <LoginDialog title="Update {profileName(l)}" username={l.username} onClose={() => (editing = null)}
-    onSubmit={async (username, password) => { await api.saveLogin(l.service, l.profile, username, password); editing = null; shown = null; await load(); note = 'Saved on this PC. This does not change the password on X or Discord; send it with a sign-in to share it.'; }} />
+  <LoginDialog title="Update {profileName(l)}" username={l.username} twoFactor={l.service === 'x'} onClose={() => (editing = null)}
+    onSubmit={async (username, password, totp) => { await api.saveLogin(l.service, l.profile, username, password, totp); editing = null; shown = null; await load(); note = 'Saved on this PC. This does not change the password on X or Discord; send it with a sign-in to share it.'; }} />
 {/if}
 {#if removing}
   {@const l = removing}
