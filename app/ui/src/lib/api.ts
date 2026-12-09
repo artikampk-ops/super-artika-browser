@@ -90,6 +90,14 @@ export interface DirectoryUser {
   created_at?: string | null;
 }
 
+export interface FollowCounts {
+  total: number;
+  today: number;
+  members: { user_id: number; total: number; today: number }[];
+  /** Days with follows in the last 14, oldest first ("2026-12-09"). */
+  days: { day: string; count: number }[];
+}
+
 export interface AdminProfile {
   id: number;
   name: string;
@@ -219,6 +227,8 @@ export const api = {
   pagesView: () => invoke<void>('pages_view'),
   teamUsers: () => invoke<DirectoryUser[]>('team_users'),
   adminData: () => invoke<AdminData>('admin_data'),
+  /** Follows by the signed-in user's team (everyone, for admins); "today" is the PC's local day. */
+  followCounts: () => invoke<FollowCounts>('follow_counts', { utcOffsetMinutes: -new Date().getTimezoneOffset() }),
   userWorkspace: (userId: number) => invoke<Workspace>('user_workspace', { userId }),
   /** Every X profile and Discord account the signed-in user can reach (own, branch, or all for admins). */
   searchIndex: () => invoke<IndexEntry[]>('search_index'),

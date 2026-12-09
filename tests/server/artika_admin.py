@@ -28,6 +28,9 @@ from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = "/var/lib/artika-control-plane/artika.db"
 PASSWORD_ITERATIONS = 310_000
+# Following counter: follows per report, and how old a follow kept back offline may be.
+FOLLOWS_PER_REQUEST = 100
+FOLLOW_MAX_AGE = 7 * 86400
 
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
@@ -472,6 +475,15 @@ class Store:
                 CREATE INDEX IF NOT EXISTS idx_sessions_device ON sessions(device_id);
                 CREATE INDEX IF NOT EXISTS idx_users_parent ON users(parent_id);
                 CREATE INDEX IF NOT EXISTS idx_profile_assignments_user ON profile_assignments(user_id);
+                CREATE TABLE IF NOT EXISTS follows (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    profile_id INTEGER,
+                    target TEXT NOT NULL,
+                    followed_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_follows_user_time ON follows(user_id, followed_at);
+                CREATE INDEX IF NOT EXISTS idx_follows_repeat ON follows(profile_id, target, followed_at);
                 """
             )
             conn.execute(
@@ -695,6 +707,112 @@ class Store:
                 f"SELECT id, username, employee_name, role, application_role, parent_id, maintenance, created_at FROM users WHERE id IN ({marks}) ORDER BY role, username",
                 [row["id"] for row in visible],
             )]
+
+    # ---------- following counter (Super ARTIKA reports each follow made in X) ----------
+
+    def _app_actor(self, conn: sqlite3.Connection, token: str, device_token: str) -> sqlite3.Row | None:
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        return conn.execute(
+            """SELECT u.id, u.role FROM sessions s JOIN users u ON u.id = s.user_id AND u.maintenance = 0
+                 JOIN devices d ON d.id = s.device_id AND d.disabled = 0
+                 JOIN device_users binding ON binding.device_id = d.id AND binding.user_id = s.user_id
+                WHERE s.token_hash = ? AND d.token = ? AND s.expires_at > ?""",
+            (token_hash, device_hash(device_token), now()),
+        ).fetchone()
+
+    @staticmethod
+    def _branch_ids(conn: sqlite3.Connection, user_id: int) -> list[int]:
+        return [row[0] for row in conn.execute(
+            """WITH RECURSIVE tree(id) AS (
+                   SELECT ? UNION SELECT u.id FROM users u JOIN tree t ON u.parent_id = t.id
+               ) SELECT id FROM tree""",
+            (user_id,),
+        )]
+
+    def record_follows_for_session(self, token: str, device_token: str, items: Any) -> dict[str, Any] | None:
+        """Records follows made by the signed-in user. Each item: profile_id (an X profile
+        assigned to them or to someone in their branch; any profile for admins), target (the
+        followed X account's numeric id) and at (seconds). The same profile following the same
+        account again within 24 hours is counted once."""
+        if not isinstance(items, list) or len(items) > FOLLOWS_PER_REQUEST:
+            return {"success": False, "message": f"Send a list of at most {FOLLOWS_PER_REQUEST} follows"}
+        moment = now()
+        with self.connect() as conn:
+            actor = self._app_actor(conn, token, device_token)
+            if not actor:
+                return None
+            admin = actor["role"] in {"admin", "super_admin"}
+            if admin:
+                allowed = {row[0] for row in conn.execute("SELECT id FROM profiles")}
+            else:
+                branch = self._branch_ids(conn, actor["id"])
+                marks = ",".join("?" for _ in branch)
+                allowed = {row[0] for row in conn.execute(
+                    f"SELECT DISTINCT profile_id FROM profile_assignments WHERE user_id IN ({marks})", branch
+                )}
+            recorded = 0
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                profile_id, target, at = item.get("profile_id"), item.get("target"), item.get("at")
+                if not isinstance(profile_id, int) or isinstance(profile_id, bool) or profile_id not in allowed:
+                    continue
+                if not isinstance(target, str) or not target.isascii() or not target.isdigit() or len(target) > 20:
+                    continue
+                # A follow kept back while the PC was offline keeps its time, within a week.
+                at = at if isinstance(at, int) and not isinstance(at, bool) and moment - FOLLOW_MAX_AGE <= at <= moment + 60 else moment
+                at = min(at, moment)
+                if conn.execute(
+                    "SELECT 1 FROM follows WHERE profile_id = ? AND target = ? AND followed_at > ? AND followed_at < ?",
+                    (profile_id, target, at - 86400, at + 86400),
+                ).fetchone():
+                    continue
+                conn.execute(
+                    "INSERT INTO follows(user_id, profile_id, target, followed_at) VALUES (?, ?, ?, ?)",
+                    (actor["id"], profile_id, target, at),
+                )
+                recorded += 1
+            return {"success": True, "recorded": recorded}
+
+    def follow_counts_for_session(self, token: str, device_token: str, offset_minutes: int) -> dict[str, Any] | None:
+        """Follows by the signed-in user's branch (everyone, for admins): in all, today, per
+        person, and per day for the last 14 days. Days are counted in the caller's local time
+        (offset_minutes east of UTC, as the PC reports it)."""
+        shift = max(-840, min(840, offset_minutes)) * 60
+        moment = now()
+        today_start = (moment + shift) // 86400 * 86400 - shift
+        since = today_start - 13 * 86400
+        with self.connect() as conn:
+            actor = self._app_actor(conn, token, device_token)
+            if not actor:
+                return None
+            if actor["role"] in {"admin", "super_admin"}:
+                scope, params = "", []
+            else:
+                branch = self._branch_ids(conn, actor["id"])
+                scope, params = f"WHERE user_id IN ({','.join('?' for _ in branch)})", branch
+            members = [
+                {"user_id": row[0], "total": row[1], "today": row[2] or 0}
+                for row in conn.execute(
+                    f"SELECT user_id, COUNT(*), SUM(followed_at >= ?) FROM follows {scope} GROUP BY user_id",
+                    [today_start, *params],
+                )
+            ]
+            day_scope = f"{scope} AND" if scope else "WHERE"
+            days = [
+                {"day": row[0], "count": row[1]}
+                for row in conn.execute(
+                    f"""SELECT date(followed_at + ?, 'unixepoch') AS day, COUNT(*) FROM follows
+                        {day_scope} followed_at >= ? GROUP BY day ORDER BY day""",
+                    [shift, *params, since],
+                )
+            ]
+            return {
+                "total": sum(m["total"] for m in members),
+                "today": sum(m["today"] for m in members),
+                "members": members,
+                "days": days,
+            }
 
     def revoke_session(self, token: str) -> None:
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -2086,6 +2204,22 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json(HTTPStatus.OK, {"users": users})
             return
+        if path == "/api/app/follow-counts":
+            if not self.is_secure_request():
+                self.send_json(HTTPStatus.UPGRADE_REQUIRED, {"error": "HTTPS is required"})
+                return
+            auth = self.headers.get("Authorization", "")
+            scheme, _, token = auth.partition(" ")
+            try:
+                offset = int(parse_qs(parsed.query).get("tz_offset", ["0"])[-1])
+            except ValueError:
+                offset = 0
+            counts = self.store.follow_counts_for_session(token, self.headers.get("X-ARTIKA-Device", ""), offset) if scheme == "Bearer" else None
+            if counts is None:
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Sign-in required"})
+                return
+            self.send_json(HTTPStatus.OK, counts)
+            return
         if path == "/api/app/admin/data":
             if not self.is_secure_request():
                 self.send_json(HTTPStatus.UPGRADE_REQUIRED, {"error": "HTTPS is required"})
@@ -2295,6 +2429,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.BAD_REQUEST, result)
             else:
                 self.send_json(HTTPStatus.OK, result)
+            return
+        if path == "/api/app/follows":
+            if not self.is_secure_request():
+                self.send_json(HTTPStatus.UPGRADE_REQUIRED, {"error": "HTTPS is required"})
+                return
+            auth = self.headers.get("Authorization", "")
+            scheme, _, token = auth.partition(" ")
+            result = self.store.record_follows_for_session(token, self.headers.get("X-ARTIKA-Device", ""), payload.get("follows")) if scheme == "Bearer" else None
+            if result is None:
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Sign-in required"})
+            else:
+                self.send_json(HTTPStatus.OK if result.get("success") else HTTPStatus.BAD_REQUEST, result)
             return
         if path == "/api/app/user-action":
             if not self.is_secure_request():
