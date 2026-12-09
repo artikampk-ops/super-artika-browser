@@ -383,4 +383,17 @@ async fn session_transfer_round_trip() {
     let envelope = encrypt_for_device(&opened, &me.public_key, &Context::x(lead, profile, &device.id)).unwrap();
     admin.save_session_bundles(lead, profile, &[OutgoingBundle { device_id: device.id.clone(), envelope: serde_json::to_value(&envelope).unwrap() }]).await.unwrap();
     assert!(admin.reserve_bundle(profile).await.unwrap().envelope.is_none());
+
+    // Central account records: the login is kept encrypted on the server; the listing
+    // only flags it; revealing it and moving the profile are recorded in its history.
+    admin.save_account(profile, &serde_json::json!({ "x_username": "@transfer_x", "x_password": "x-pass-1", "totp_secret": "gezd gnbv gy3t qojq", "status": "Needs login" })).await.unwrap();
+    assert!(matches!(admin.save_account(profile, &serde_json::json!({ "totp_secret": "123" })).await, Err(ApiError::Rejected { .. })));
+    let view = admin.accounts().await.unwrap();
+    assert!(view.can_edit);
+    let record = view.accounts.iter().find(|a| a.profile_id == profile).expect("the profile's record");
+    assert_eq!((record.x_username.as_str(), record.has_x_password, record.has_2fa, record.status.as_str(), record.kind.as_str()), ("transfer_x", true, true, "Needs login", "Active"));
+    let secrets = admin.reveal_account(profile, "view").await.unwrap();
+    assert_eq!((secrets.x_password.as_str(), secrets.totp_secret.as_str()), ("x-pass-1", "GEZDGNBVGY3TQOJQ"));
+    let history = admin.account_history(profile).await.unwrap();
+    assert!(history.iter().any(|e| e.action == "reserve") && history.iter().any(|e| e.action == "login") && history.iter().any(|e| e.action == "secrets"));
 }

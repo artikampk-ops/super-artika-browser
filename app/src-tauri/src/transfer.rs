@@ -699,7 +699,16 @@ fn move_blocking(app: &AppHandle, profile: i64, to: Option<i64>, without_sign_in
     } else if current.user_ids.is_empty() {
         return Ok(MoveResult { signed_in: false, devices: 0, note: Some("It is already in Reserve Accounts.".into()) });
     }
-    let payload = reachable_sign_in(app, &api, profile, &current.user_ids);
+    let mut payload = reachable_sign_in(app, &api, profile, &current.user_ids);
+    // A super admin sends the saved login (and 2FA) along, so the agent's PC can sign in
+    // again by itself if X ever signs it out.
+    if let Some(p) = payload.as_mut() {
+        if p.get("login").is_none_or(|l| l.is_null()) {
+            if let Ok(login) = crate::logins::source_login(app, "x", profile) {
+                p["login"] = serde_json::to_value(login).unwrap_or_default();
+            }
+        }
+    }
     if payload.is_none() && !without_sign_in {
         return Err("NO_SIGN_IN".into());
     }

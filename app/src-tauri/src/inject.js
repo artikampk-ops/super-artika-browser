@@ -24,9 +24,9 @@
   let discordToken = null;
   // A received login for this profile, handed over by the app while its login page shows.
   let provided = null;
-  const provideLogin = (service, username, password) => {
+  const provideLogin = (service, username, password, code) => {
     if (typeof username !== 'string' || typeof password !== 'string') return 'no';
-    provided = { service, username, password };
+    provided = { service, username, password, code: typeof code === 'string' && /^\d{6}$/.test(code) ? code : '' };
     return 'ok';
   };
   // Last keyboard/mouse input, for idle logout (ARTIKA_IDLE_LOGOUT_MINUTES).
@@ -217,6 +217,21 @@
       const service = loginService();
       if (service !== lastService) { lastService = service; completed.clear(); }
       if (!service || !provided || provided.service !== service) return;
+      // X's 2FA step, after the password: one numeric code field. The code changes every
+      // 30 s; the app hands over the current one every few seconds.
+      if (service === 'x' && completed.has('password') && !completed.has('code') && provided.code) {
+        const codeField = [...document.querySelectorAll('input[data-testid="ocfEnterTextTextInput"],input[inputmode="numeric"],input[autocomplete="one-time-code"]')].find(visible);
+        const asksCode = codeField && /code|authenticat/i.test(document.body.innerText.slice(0, 4000));
+        if (codeField && asksCode && !codeField.value) {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(codeField, provided.code);
+          codeField.dispatchEvent(new Event('input', { bubbles: true }));
+          codeField.dispatchEvent(new Event('change', { bubbles: true }));
+          completed.add('code');
+          const next = [...document.querySelectorAll('button,[role="button"]')].find(el => visible(el) && ['next', 'log in', 'verify', 'confirm'].includes(el.textContent.trim().toLowerCase()));
+          if (next) next.click(); else if (codeField.form) codeField.form.requestSubmit();
+          return;
+        }
+      }
       const identifier = [...document.querySelectorAll(service === 'discord' ? 'input[name="email"]' : 'input[autocomplete~="username"]')].find(visible) || null;
       const password = [...document.querySelectorAll('input[type="password"]')].find(visible) || null;
       const step = password ? 'password' : 'username';

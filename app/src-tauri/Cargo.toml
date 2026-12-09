@@ -1,6 +1,6 @@
 [package]
 name = "super-artika"
-version = "0.11.12"
+version = "0.11.13"
 description = "Super ARTIKA Browser"
 edition = "2021"
 publish = false
@@ -13,6 +13,9 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2.12", features = ["unstable"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# logins.rs: 2FA codes (TOTP).
+hmac = "0.12"
+sha1 = "0.10"
 url = "2"
 tokio = { version = "1", features = ["sync", "time"] }
 tauri-plugin-global-shortcut = "2"

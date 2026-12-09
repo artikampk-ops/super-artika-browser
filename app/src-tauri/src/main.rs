@@ -577,6 +577,7 @@ fn sign_out_locally(app: &AppHandle, reason: Option<&str>) {
 fn signed_in(app: &AppHandle, view: &SessionView) {
     app.state::<AppState>().session.lock().unwrap().current = Some(view.clone());
     logins::import_legacy_once(app, view.user.id, &view.user.role);
+    logins::upload_local_once(app, view.user.id, &view.user.role);
     restore_tabs(app, view);
 }
 
@@ -961,6 +962,10 @@ fn main() {
             logins::reveal_saved_login,
             logins::save_login,
             logins::forget_login,
+            logins::accounts,
+            logins::account_history,
+            logins::save_account,
+            logins::reveal_account,
             upkeep::report_activity,
             transfer::send_all_sessions,
             transfer::move_profile,

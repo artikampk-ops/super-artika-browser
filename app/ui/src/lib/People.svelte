@@ -469,8 +469,8 @@
   <MoveDialog profile={dialog.profile} users={people} onClose={() => (dialog = null)} onDone={async m => { await refreshSelected(); done(m); }} />
 {:else if dialog?.kind === 'login'}
   {@const target = dialog}
-  <LoginDialog title="Saved login for {target.name}" onClose={() => (dialog = null)}
-    onSubmit={async (username, password) => { await api.saveLogin(target.service, target.profile, username, password); await loadSaved(); done(`Login saved for “${target.name}”.`); }} />
+  <LoginDialog title="Saved login for {target.name}" twoFactor={target.service === 'x'} onClose={() => (dialog = null)}
+    onSubmit={async (username, password, totp) => { await api.saveLogin(target.service, target.profile, username, password, totp); await loadSaved(); done(`Login saved for “${target.name}”.`); }} />
 {:else if dialog?.kind === 'name'}
   <TextDialog title={dialog.title} label={dialog.label} value={dialog.value} submitLabel={dialog.submit} onSubmit={dialog.run} onClose={() => (dialog = null)} />
 {/if}

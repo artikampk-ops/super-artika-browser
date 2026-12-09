@@ -12,6 +12,7 @@ import base64
 import calendar
 import datetime
 import hashlib
+import hmac
 import html
 import ipaddress
 import json
@@ -241,6 +242,251 @@ def json_bytes(payload: Any) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+
+# ---------- central account records (Super ARTIKA "Accounts") ----------
+
+ACCOUNT_STATUSES = ("Working", "Needs login", "Locked", "Suspended", "Banned")
+SHEET_HEADER = [
+    "Room Code", "Agent Name", "Agent Code", "X Username", "X Password", "Discord Username",
+    "Discord Password", "2FA Status", "2FA Secret", "Account Status", "Account Type", "ARTIKA ID",
+]
+BASE32_SECRET = re.compile(r"^[A-Z2-7]{16,128}=*$")
+
+
+def normalize_totp_secret(value: Any) -> str:
+    """A 2FA (TOTP) setup key as X shows it: base32, spaces and case ignored ("" = none)."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("2FA secret must be text")
+    secret = re.sub(r"[\s-]", "", value).upper()
+    if secret and not BASE32_SECRET.match(secret):
+        raise ValueError("2FA secret must be the setup key X shows (letters A-Z and digits 2-7)")
+    return secret
+
+
+class SecretBox:
+    """Authenticated encryption from the standard library: an HMAC-SHA256 counter-mode
+    keystream with an HMAC-SHA256 tag over nonce and ciphertext (encrypt-then-MAC).
+    Separate keys for both are derived from one 32-byte master key."""
+
+    def __init__(self, key: bytes) -> None:
+        if len(key) != 32:
+            raise ValueError("The secret key must be 32 bytes")
+        self.enc_key = hmac.new(key, b"artika-accounts-enc", hashlib.sha256).digest()
+        self.mac_key = hmac.new(key, b"artika-accounts-mac", hashlib.sha256).digest()
+
+    def _stream(self, nonce: bytes, length: int) -> bytes:
+        blocks = []
+        for counter in range((length + 31) // 32):
+            blocks.append(hmac.new(self.enc_key, nonce + counter.to_bytes(8, "big"), hashlib.sha256).digest())
+        return b"".join(blocks)[:length]
+
+    def seal(self, data: bytes) -> str:
+        nonce = secrets.token_bytes(16)
+        cipher = bytes(a ^ b for a, b in zip(data, self._stream(nonce, len(data))))
+        tag = hmac.new(self.mac_key, b"v1" + nonce + cipher, hashlib.sha256).digest()
+        return "v1:" + base64.b64encode(nonce + cipher + tag).decode("ascii")
+
+    def open(self, text: str) -> bytes:
+        if not text.startswith("v1:"):
+            raise ValueError("Unknown secret format")
+        raw = base64.b64decode(text[3:])
+        nonce, cipher, tag = raw[:16], raw[16:-32], raw[-32:]
+        if len(raw) < 48 or not hmac.compare_digest(tag, hmac.new(self.mac_key, b"v1" + nonce + cipher, hashlib.sha256).digest()):
+            raise ValueError("The stored secret was altered or the key changed")
+        return bytes(a ^ b for a, b in zip(cipher, self._stream(nonce, len(cipher))))
+
+
+def load_secret_key(db_path: str) -> bytes:
+    """ARTIKA_SECRET_KEY (base64, 32 bytes) or a key file beside the database, made once."""
+    configured = os.environ.get("ARTIKA_SECRET_KEY", "").strip()
+    if configured:
+        return base64.b64decode(configured)
+    path = Path(db_path).parent / "artika-secret.key"
+    if not path.exists():
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(secrets.token_bytes(32))
+    return path.read_bytes()
+
+
+# ---- Google service account sign-in (RS256 JWT), standard library only ----
+
+def _der_item(data: bytes, pos: int) -> tuple[int, bytes, int]:
+    tag, length = data[pos], data[pos + 1]
+    pos += 2
+    if length & 0x80:
+        size = length & 0x7F
+        length = int.from_bytes(data[pos:pos + size], "big")
+        pos += size
+    return tag, data[pos:pos + length], pos + length
+
+
+def _der_sequence(body: bytes) -> list[tuple[int, bytes]]:
+    items, pos = [], 0
+    while pos < len(body):
+        tag, value, pos = _der_item(body, pos)
+        items.append((tag, value))
+    return items
+
+
+def rsa_private_key(pem: str) -> tuple[int, int, int]:
+    """(n, e, d) of a PKCS#8 ("BEGIN PRIVATE KEY", as Google issues) or PKCS#1 RSA key."""
+    lines = [line.strip() for line in pem.strip().splitlines() if line.strip() and not line.startswith("-----")]
+    der = base64.b64decode("".join(lines))
+    _, body, _ = _der_item(der, 0)
+    items = _der_sequence(body)
+    if len(items) >= 3 and items[1][0] == 0x30 and items[2][0] == 0x04:  # PKCS#8 wraps PKCS#1
+        _, body, _ = _der_item(items[2][1], 0)
+        items = _der_sequence(body)
+    numbers = [int.from_bytes(value, "big") for tag, value in items if tag == 0x02]
+    if len(numbers) < 4:
+        raise ValueError("Not an RSA private key")
+    return numbers[1], numbers[2], numbers[3]
+
+
+SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
+
+
+def rs256_sign(key: tuple[int, int, int], message: bytes) -> bytes:
+    """RSASSA-PKCS1-v1_5 with SHA-256."""
+    n, _, d = key
+    size = (n.bit_length() + 7) // 8
+    digest = SHA256_DIGEST_INFO + hashlib.sha256(message).digest()
+    encoded = b"\x00\x01" + b"\xff" * (size - len(digest) - 3) + b"\x00" + digest
+    return pow(int.from_bytes(encoded, "big"), d, n).to_bytes(size, "big")
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+class SheetSync:
+    """Keeps a Google Sheet tab equal to the account records. Every change pokes it; a
+    background thread rewrites the tab a few seconds later (repeated pokes coalesce).
+
+    Configured by GOOGLE_SERVICE_ACCOUNT_JSON (the key file's JSON), GOOGLE_SHEET_ID and
+    optionally GOOGLE_SHEET_TAB (default "Accounts"). Without them it does nothing.
+    """
+
+    TOKEN_URL = "https://oauth2.googleapis.com/token"
+    SCOPE = "https://www.googleapis.com/auth/spreadsheets"
+
+    def __init__(self, store: "Store") -> None:
+        self.store = store
+        self.sheet_id = os.environ.get("GOOGLE_SHEET_ID", "").strip()
+        self.tab = os.environ.get("GOOGLE_SHEET_TAB", "").strip() or "Accounts"
+        self.account: dict[str, Any] | None = None
+        raw = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+        self.error = ""
+        if raw:
+            try:
+                self.account = json.loads(raw)
+                self.key = rsa_private_key(self.account["private_key"])
+            except (ValueError, KeyError, TypeError) as exc:
+                self.account = None
+                self.error = f"The service account key could not be read: {exc}"
+        self.token = ""
+        self.token_expires = 0.0
+        self.last_sync = 0
+        self.rows = 0
+        self.wake = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.account and self.sheet_id)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "configured": self.configured,
+            "service_account": (self.account or {}).get("client_email", ""),
+            "last_sync": self.last_sync,
+            "rows": self.rows,
+            "error": self.error,
+        }
+
+    def start(self) -> None:
+        if not self.configured or self.thread:
+            return
+        self.thread = threading.Thread(target=self._run, name="sheet-sync", daemon=True)
+        self.thread.start()
+        self.poke()
+
+    def poke(self) -> None:
+        self.wake.set()
+
+    def _run(self) -> None:
+        while True:
+            self.wake.wait(timeout=1800)  # also a full refresh every half hour
+            time.sleep(3)
+            self.wake.clear()
+            try:
+                self.sync()
+                self.error = ""
+            except Exception as exc:  # keep running; the next poke tries again
+                self.error = str(exc)[:300]
+                print(f"WARNING: Google Sheet sync failed: {self.error}")
+                time.sleep(30)
+
+    def _request(self, method: str, url: str, body: Any = None, form: dict[str, str] | None = None) -> Any:
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        headers = {}
+        data = None
+        if form is not None:
+            data = urllib.parse.urlencode(form).encode("ascii")
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        elif body is not None:
+            data = json_bytes(body)
+            headers["Content-Type"] = "application/json"
+        if not url.startswith(self.TOKEN_URL):
+            headers["Authorization"] = f"Bearer {self._access_token()}"
+        request = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                text = response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+            raise RuntimeError(f"Google answered {exc.code}: {detail}") from None
+        return json.loads(text) if text else {}
+
+    def _access_token(self) -> str:
+        if self.token and time.time() < self.token_expires - 60:
+            return self.token
+        moment = int(time.time())
+        header = b64url(json_bytes({"alg": "RS256", "typ": "JWT"}))
+        claims = b64url(json_bytes({
+            "iss": self.account["client_email"], "scope": self.SCOPE, "aud": self.TOKEN_URL,
+            "iat": moment, "exp": moment + 3600,
+        }))
+        signing_input = f"{header}.{claims}".encode("ascii")
+        assertion = f"{header}.{claims}.{b64url(rs256_sign(self.key, signing_input))}"
+        answer = self._request("POST", self.TOKEN_URL, form={
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion,
+        })
+        self.token = answer["access_token"]
+        self.token_expires = time.time() + int(answer.get("expires_in", 3600))
+        return self.token
+
+    def sync(self) -> None:
+        from urllib.parse import quote
+
+        rows = [SHEET_HEADER] + self.store.sheet_rows()
+        base = f"https://sheets.googleapis.com/v4/spreadsheets/{quote(self.sheet_id)}"
+        sheet = self._request("GET", f"{base}?fields=sheets.properties.title")
+        titles = {s["properties"]["title"] for s in sheet.get("sheets", [])}
+        if self.tab not in titles:
+            self._request("POST", f"{base}:batchUpdate", {"requests": [{"addSheet": {"properties": {"title": self.tab}}}]})
+        tab = quote(f"'{self.tab}'", safe="")
+        self._request("POST", f"{base}/values/{tab}:clear", {})
+        self._request("PUT", f"{base}/values/{tab}!A1?valueInputOption=RAW", {"values": rows})
+        self.last_sync = now()
+        self.rows = len(rows) - 1
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -291,6 +537,8 @@ class Store:
     def __init__(self, path: str, require_device_approval: bool = False) -> None:
         self.path = path
         self.require_device_approval = require_device_approval
+        self._box: SecretBox | None = None
+        self.sheet = SheetSync(self)
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._init()
 
@@ -533,6 +781,30 @@ class Store:
                     updated_at INTEGER NOT NULL,
                     PRIMARY KEY (profile_id, device_id)
                 );
+                -- Accounts: one record per X profile (kept after the profile is deleted).
+                -- secret: SecretBox of {"x_password", "discord_password", "totp_secret"}.
+                CREATE TABLE IF NOT EXISTS accounts (
+                    profile_id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    x_username TEXT NOT NULL DEFAULT '',
+                    discord_username TEXT NOT NULL DEFAULT '',
+                    secret TEXT NOT NULL DEFAULT '',
+                    has_x_password INTEGER NOT NULL DEFAULT 0,
+                    has_discord_password INTEGER NOT NULL DEFAULT 0,
+                    has_2fa INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'Working',
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS account_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id INTEGER NOT NULL,
+                    at INTEGER NOT NULL,
+                    actor TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_account_history_profile ON account_history(profile_id, at);
                 """
             )
             conn.execute(
@@ -1163,6 +1435,254 @@ class Store:
                 "device_id": actor["device_id"],
             }
 
+    # ---------- Accounts: the central record of every X profile ----------
+
+    def _secret_box(self) -> SecretBox:
+        if self._box is None:
+            self._box = SecretBox(load_secret_key(self.path))
+        return self._box
+
+    @staticmethod
+    def _assignment_snapshot(conn: sqlite3.Connection) -> dict[int, tuple[str, frozenset[int]]]:
+        held: dict[int, set[int]] = {}
+        for row in conn.execute("SELECT profile_id, user_id FROM profile_assignments"):
+            held.setdefault(row["profile_id"], set()).add(row["user_id"])
+        return {row["id"]: (row["name"], frozenset(held.get(row["id"], ()))) for row in conn.execute("SELECT id, name FROM profiles")}
+
+    def account_snapshot(self) -> dict[int, tuple[str, frozenset[int]]]:
+        with self.connect() as conn:
+            return self._assignment_snapshot(conn)
+
+    def note_account_changes(self, before: dict[int, tuple[str, frozenset[int]]], actor: str) -> None:
+        """Writes the account history of what changed since `before` (created, renamed,
+        assigned, moved, moved to the reserve, deleted) and refreshes the Google Sheet."""
+        try:
+            with self.connect() as conn:
+                after = self._assignment_snapshot(conn)
+                people = {row["id"]: (row["employee_name"] or row["username"], row["username"]) for row in conn.execute(
+                    "SELECT id, username, employee_name FROM users"
+                )}
+
+                def who(ids: frozenset[int]) -> str:
+                    names = [f"{people[i][0]} ({people[i][1]})" if i in people and people[i][0] != people[i][1] else (people[i][1] if i in people else f"user {i}") for i in sorted(ids)]
+                    return ", ".join(names)
+
+                moment = now()
+                events: list[tuple[int, str, str]] = []
+                for profile_id in sorted(set(before) | set(after)):
+                    old, new = before.get(profile_id), after.get(profile_id)
+                    if old is None and new is not None:
+                        events.append((profile_id, "created", f"Created as “{new[0]}”" + (f", given to {who(new[1])}" if new[1] else " in Reserve")))
+                        continue
+                    if new is None and old is not None:
+                        events.append((profile_id, "deleted", f"Deleted “{old[0]}”" + (f" (was with {who(old[1])})" if old[1] else " (was in Reserve)")))
+                        continue
+                    if old[0] != new[0]:
+                        events.append((profile_id, "renamed", f"Renamed from “{old[0]}” to “{new[0]}”"))
+                    if old[1] != new[1]:
+                        if not new[1]:
+                            events.append((profile_id, "reserve", f"Moved to Reserve from {who(old[1])}"))
+                        elif not old[1]:
+                            events.append((profile_id, "assigned", f"Assigned from Reserve to {who(new[1])}"))
+                        else:
+                            events.append((profile_id, "transferred", f"Moved from {who(old[1])} to {who(new[1])}"))
+                with conn:
+                    conn.execute("INSERT OR IGNORE INTO accounts(profile_id, name, updated_at) SELECT id, name, ? FROM profiles", (moment,))
+                    for profile_id, (name, _) in after.items():
+                        conn.execute("UPDATE accounts SET name = ?, deleted = 0 WHERE profile_id = ? AND (name <> ? OR deleted <> 0)", (name, profile_id, name))
+                    for profile_id in set(before) - set(after):
+                        conn.execute("UPDATE accounts SET deleted = 1, updated_at = ? WHERE profile_id = ?", (moment, profile_id))
+                    conn.executemany(
+                        "INSERT INTO account_history(profile_id, at, actor, action, details) VALUES (?, ?, ?, ?, ?)",
+                        [(profile_id, moment, actor, action, details) for profile_id, action, details in events],
+                    )
+        except sqlite3.Error as exc:  # history must never undo the change itself
+            print(f"WARNING: could not write account history: {exc}")
+        self.sheet.poke()
+
+    def _session_actor(self, conn: sqlite3.Connection, token: str, device_token: str) -> sqlite3.Row | None:
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        return conn.execute(
+            """SELECT u.id, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id AND u.maintenance = 0
+                 JOIN devices d ON d.id = s.device_id AND d.disabled = 0
+                 JOIN device_users binding ON binding.device_id = d.id AND binding.user_id = s.user_id
+                WHERE s.token_hash = ? AND d.token = ? AND s.expires_at > ?""",
+            (token_hash, device_hash(device_token), now()),
+        ).fetchone()
+
+    def session_username(self, token: str) -> str:
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT u.username FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?", (token_hash,)
+            ).fetchone()
+        return row["username"] if row else "app"
+
+    def _account_rows(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        conn.execute("INSERT OR IGNORE INTO accounts(profile_id, name, updated_at) SELECT id, name, ? FROM profiles", (now(),))
+        live = {row["id"] for row in conn.execute("SELECT id FROM profiles")}
+        agents: dict[int, list[dict[str, Any]]] = {}
+        for row in conn.execute(
+            """SELECT a.profile_id, u.id, u.username, u.employee_name FROM profile_assignments a
+                 JOIN users u ON u.id = a.user_id ORDER BY u.username"""
+        ):
+            agents.setdefault(row["profile_id"], []).append({
+                "user_id": row["id"], "username": row["username"], "employee_name": row["employee_name"] or "",
+                "room": room_code(row["username"]),
+            })
+        out = []
+        for row in conn.execute("SELECT * FROM accounts ORDER BY name COLLATE NOCASE, profile_id"):
+            held = agents.get(row["profile_id"], [])
+            kind = "Deleted" if row["deleted"] or row["profile_id"] not in live else "Active" if held else "Reserve"
+            out.append({
+                "profile_id": row["profile_id"], "name": row["name"], "type": kind, "agents": held,
+                "x_username": row["x_username"], "discord_username": row["discord_username"],
+                "has_x_password": bool(row["has_x_password"]), "has_discord_password": bool(row["has_discord_password"]),
+                "has_2fa": bool(row["has_2fa"]), "status": row["status"], "updated_at": row["updated_at"],
+            })
+        return out
+
+    def accounts_for_session(self, token: str, device_token: str) -> dict[str, Any] | None:
+        """Every account record (no secrets). Admins see them; super admins also edit."""
+        with self.connect() as conn:
+            actor = self._session_actor(conn, token, device_token)
+            if not actor or actor["role"] not in {"admin", "super_admin"}:
+                return None
+            return {
+                "accounts": self._account_rows(conn), "statuses": list(ACCOUNT_STATUSES),
+                "can_edit": actor["role"] == "super_admin", "sheet": self.sheet.status(),
+            }
+
+    def account_history_for_session(self, token: str, device_token: str, profile_id: Any) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            actor = self._session_actor(conn, token, device_token)
+            if not actor or actor["role"] not in {"admin", "super_admin"}:
+                return None
+            try:
+                profile_id = int(profile_id)
+            except (TypeError, ValueError):
+                return {"success": False, "message": "Invalid profile id"}
+            rows = [dict(row) for row in conn.execute(
+                "SELECT at, actor, action, details FROM account_history WHERE profile_id = ? ORDER BY at DESC, id DESC LIMIT 300",
+                (profile_id,),
+            )]
+            return {"success": True, "history": rows}
+
+    def account_action(self, token: str, device_token: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """Super admins: "save" an account's login details (passwords and the 2FA secret
+        are encrypted; a field left out is kept, "" clears it) and status, or "reveal"
+        them for viewing, sending to an agent or signing in on this PC."""
+        with self.connect() as conn:
+            actor = self._session_actor(conn, token, device_token)
+            if not actor or actor["role"] != "super_admin":
+                return None
+            action = str(payload.get("action") or "")
+            try:
+                profile_id = int(payload.get("profile_id"))
+            except (TypeError, ValueError):
+                return {"success": False, "message": "Invalid profile id"}
+            conn.execute("INSERT OR IGNORE INTO accounts(profile_id, name, updated_at) SELECT id, name, ? FROM profiles", (now(),))
+            row = conn.execute("SELECT * FROM accounts WHERE profile_id = ?", (profile_id,)).fetchone()
+            if not row:
+                return {"success": False, "message": "Profile not found"}
+            box = self._secret_box()
+            try:
+                stored = json.loads(box.open(row["secret"])) if row["secret"] else {}
+            except ValueError as exc:
+                return {"success": False, "message": str(exc)}
+            moment = now()
+            if action == "reveal":
+                purpose = str(payload.get("purpose") or "view")
+                label = {"send": "Login sent to an agent's PC", "open": "Login used to sign in on an admin PC"}.get(purpose, "Passwords viewed")
+                if purpose != "silent":
+                    with conn:
+                        conn.execute(
+                            "INSERT INTO account_history(profile_id, at, actor, action, details) VALUES (?, ?, ?, 'secrets', ?)",
+                            (profile_id, moment, actor["username"], label),
+                        )
+                return {
+                    "success": True, "x_username": row["x_username"], "discord_username": row["discord_username"],
+                    "x_password": stored.get("x_password", ""), "discord_password": stored.get("discord_password", ""),
+                    "totp_secret": stored.get("totp_secret", ""),
+                }
+            if action != "save":
+                return {"success": False, "message": "Unsupported account action"}
+            if row["deleted"]:
+                return {"success": False, "message": "This profile was deleted"}
+            try:
+                x_username = str(payload.get("x_username", row["x_username"]) or "").strip().lstrip("@")
+                discord_username = str(payload.get("discord_username", row["discord_username"]) or "").strip()
+                status = str(payload.get("status", row["status"]) or "Working")
+                if len(x_username) > 100 or len(discord_username) > 100:
+                    raise ValueError("Usernames must be at most 100 characters")
+                if status not in ACCOUNT_STATUSES:
+                    raise ValueError("Unknown account status")
+                secret = dict(stored)
+                changed = []
+                labels = {"x_password": "X password", "discord_password": "Discord password", "totp_secret": "2FA secret"}
+                for field, label in labels.items():
+                    if field not in payload or payload[field] is None:
+                        continue
+                    value = payload[field]
+                    if not isinstance(value, str) or len(value) > 4096:
+                        raise ValueError(f"{label} must be text up to 4096 characters")
+                    value = normalize_totp_secret(value) if field == "totp_secret" else value
+                    if value != secret.get(field, ""):
+                        changed.append(f"{label} {'removed' if not value else 'saved'}")
+                    if value:
+                        secret[field] = value
+                    else:
+                        secret.pop(field, None)
+            except ValueError as exc:
+                return {"success": False, "message": str(exc)}
+            if x_username != row["x_username"]:
+                changed.insert(0, f"X username {x_username or 'removed'}")
+            if discord_username != row["discord_username"]:
+                changed.append(f"Discord username {discord_username or 'removed'}")
+            if status != row["status"]:
+                changed.append(f"Status {row['status']} → {status}")
+            if not changed:
+                return {"success": True}
+            with conn:
+                conn.execute(
+                    """UPDATE accounts SET x_username = ?, discord_username = ?, secret = ?, has_x_password = ?,
+                       has_discord_password = ?, has_2fa = ?, status = ?, updated_at = ? WHERE profile_id = ?""",
+                    (x_username, discord_username, box.seal(json_bytes(secret)) if secret else "",
+                     int(bool(secret.get("x_password"))), int(bool(secret.get("discord_password"))),
+                     int(bool(secret.get("totp_secret"))), status, moment, profile_id),
+                )
+                conn.execute(
+                    "INSERT INTO account_history(profile_id, at, actor, action, details) VALUES (?, ?, ?, 'login', ?)",
+                    (profile_id, moment, actor["username"], "; ".join(changed)),
+                )
+        self.sheet.poke()
+        return {"success": True}
+
+    def sheet_rows(self) -> list[list[str]]:
+        """The Google Sheet rows: account details and secure references, never secrets."""
+        with self.connect() as conn:
+            accounts = self._account_rows(conn)
+        order = {"Active": 0, "Reserve": 1, "Deleted": 2}
+        accounts.sort(key=lambda a: (order[a["type"]], (a["agents"][0]["room"] if a["agents"] else "~"), (a["agents"][0]["username"] if a["agents"] else ""), a["name"].lower()))
+        rows = []
+        for a in accounts:
+            ref = f"Saved in ARTIKA (ref P{a['profile_id']})"
+            rows.append([
+                ", ".join(dict.fromkeys(g["room"] for g in a["agents"] if g["room"])),
+                ", ".join(g["employee_name"] or g["username"] for g in a["agents"]),
+                ", ".join(g["username"] for g in a["agents"]),
+                a["x_username"],
+                ref if a["has_x_password"] else "",
+                a["discord_username"],
+                ref if a["has_discord_password"] else "",
+                "Enabled" if a["has_2fa"] else "Off",
+                ref if a["has_2fa"] else "",
+                a["status"],
+                a["type"],
+                a["name"],
+            ])
+        return rows
+
     # ---------- Reserve Accounts: X profiles assigned to nobody, sign-in kept for admins ----------
 
     def reserve_transfer(self, token: str, device_token: str, action: str, profile_id: Any, bundles: Any = None) -> dict[str, Any] | None:
@@ -1339,7 +1859,10 @@ class Store:
             return row[0] if row else None
 
     def app_user_mutate(self, token: str, device_token: str, action: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        before = self.account_snapshot()
         result = self._app_user_mutate(token, device_token, action, payload)
+        if result and result.get("success"):
+            self.note_account_changes(before, self.session_username(token))
         self._record(self.session_user_id(token) or "app", f"user:{action}", payload, result)
         return result
 
@@ -1563,7 +2086,10 @@ class Store:
         return {"success": True, "updated": len(changed_ids), "passwords_updated": len(password_changes)}
 
     def app_admin_mutate(self, token: str, device_token: str, action: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        before = self.account_snapshot()
         result = self._app_admin_mutate(token, device_token, action, payload)
+        if result and result.get("success"):
+            self.note_account_changes(before, self.session_username(token))
         self._record(self.session_user_id(token) or "app", f"app-admin:{action}", payload, result)
         return result
 
@@ -1769,7 +2295,10 @@ class Store:
     def admin_mutate(self, action: str, payload: dict[str, Any], actor: dict[str, Any] | None = None) -> dict[str, Any]:
         """Web admin panel action. `actor` is the signed-in admin account (role decides access)."""
         actor = actor or {"username": "admin-panel", "role": "super_admin"}
+        before = self.account_snapshot()
         result = self._admin_mutate(action, payload, str(actor.get("role") or "admin"))
+        if result and result.get("success"):
+            self.note_account_changes(before, f"admin-panel:{actor.get('username')}")
         self._record(f"admin-panel:{actor.get('username')}", f"panel:{action}", payload, result)
         return result
 
@@ -2429,6 +2958,23 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json(HTTPStatus.OK, counts)
             return
+        if path in {"/api/app/accounts", "/api/app/account-history"}:
+            if not self.is_secure_request():
+                self.send_json(HTTPStatus.UPGRADE_REQUIRED, {"error": "HTTPS is required"})
+                return
+            scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+            device = self.headers.get("X-ARTIKA-Device", "")
+            if scheme != "Bearer":
+                result = None
+            elif path == "/api/app/accounts":
+                result = self.store.accounts_for_session(token, device)
+            else:
+                result = self.store.account_history_for_session(token, device, parse_qs(parsed.query).get("profile_id", [""])[-1])
+            if result is None:
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Administrator sign-in required"})
+            else:
+                self.send_json(HTTPStatus.OK if result.get("success", True) else HTTPStatus.BAD_REQUEST, result)
+            return
         if path in {"/api/app/reserve-keys", "/api/app/reserve-bundle"}:
             if not self.is_secure_request():
                 self.send_json(HTTPStatus.UPGRADE_REQUIRED, {"error": "HTTPS is required"})
@@ -2622,6 +3168,17 @@ class Handler(BaseHTTPRequestHandler):
                 target_user_id=user_id, profile_id=profile_id) if scheme == "Bearer" else None
             status = HTTPStatus.FORBIDDEN if result is None else HTTPStatus.OK if result.get("success") else HTTPStatus.BAD_REQUEST
             self.send_json(status, result or {"error": "Administrator sign-in required"})
+            return
+        if path == "/api/app/accounts":
+            if not self.is_secure_request():
+                self.send_json(HTTPStatus.UPGRADE_REQUIRED, {"error": "HTTPS is required"})
+                return
+            scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+            result = self.store.account_action(token, self.headers.get("X-ARTIKA-Device", ""), payload) if scheme == "Bearer" else None
+            if result is None:
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Super admin sign-in required"})
+            else:
+                self.send_json(HTTPStatus.OK if result.get("success") else HTTPStatus.BAD_REQUEST, result)
             return
         if path == "/api/app/reserve-bundles":
             if not self.is_secure_request():
@@ -2913,6 +3470,9 @@ def main() -> None:
 
     Handler.config = config
     Handler.store = Store(config.db_path, require_device_approval=config.require_device_approval)
+    Handler.store.sheet.start()
+    if Handler.store.sheet.error:
+        print(f"WARNING: {Handler.store.sheet.error}")
 
     if config.admin_password and len(config.admin_password) < 12:
         print("WARNING: ARTIKA_ADMIN_PASSWORD is shorter than 12 characters; use a long unique password.")

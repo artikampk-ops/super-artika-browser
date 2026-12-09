@@ -122,6 +122,48 @@ export interface FollowReport {
   team_leads: { user_id: number; username: string; employee_name: string }[];
 }
 
+
+/** The central record of one X profile (Accounts panel). Secrets are only flagged. */
+export interface AccountRecord {
+  profile_id: number;
+  name: string;
+  type: 'Active' | 'Reserve' | 'Deleted';
+  agents: { user_id: number; username: string; employee_name: string; room: string }[];
+  x_username: string;
+  discord_username: string;
+  has_x_password: boolean;
+  has_discord_password: boolean;
+  has_2fa: boolean;
+  status: string;
+  updated_at: number;
+}
+
+export interface AccountsView {
+  accounts: AccountRecord[];
+  statuses: string[];
+  can_edit: boolean;
+  sheet: { configured: boolean; service_account: string; last_sync: number; rows: number; error: string };
+}
+
+export interface AccountSecrets {
+  x_username: string;
+  discord_username: string;
+  x_password: string;
+  discord_password: string;
+  totp_secret: string;
+  /** The current 2FA code and how many seconds it stays valid. */
+  code: string | null;
+  code_seconds: number | null;
+}
+
+export interface AccountChanges {
+  x_username?: string;
+  x_password?: string;
+  discord_username?: string;
+  discord_password?: string;
+  totp_secret?: string;
+  status?: string;
+}
 export interface AdminProfile {
   id: number;
   name: string;
@@ -242,8 +284,12 @@ export const api = {
   sendAllSessions: (owner: number, withLogin = false, service?: PageKind) => invoke<TransferProgress>('send_all_sessions', { owner, withLogin, service: service ?? null }),
   savedLogins: () => invoke<SavedLogin[]>('list_saved_logins'),
   revealSavedLogin: (service: PageKind, profile: number) => invoke<string>('reveal_saved_login', { service, profile }),
-  saveLogin: (service: PageKind, profile: number, username: string, password: string) => invoke<void>('save_login', { service, profile, username, password }),
+  saveLogin: (service: PageKind, profile: number, username: string, password: string, totp = '') => invoke<void>('save_login', { service, profile, username, password, totp: totp || null }),
   forgetLogin: (service: PageKind, profile: number) => invoke<void>('forget_login', { service, profile }),
+  accounts: () => invoke<AccountsView>('accounts'),
+  accountHistory: (profile: number) => invoke<{ at: number; actor: string; action: string; details: string }[]>('account_history', { profile }),
+  saveAccount: (profile: number, changes: AccountChanges) => invoke<void>('save_account', { profile, changes }),
+  revealAccount: (profile: number) => invoke<AccountSecrets>('reveal_account', { profile }),
   toggleIdManager: () => invoke<void>('toggle_id_manager'),
   updateReady: () => invoke<UpdateReady | null>('update_ready'),
   installUpdate: () => invoke<void>('install_update'),
