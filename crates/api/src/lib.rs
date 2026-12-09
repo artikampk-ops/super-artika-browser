@@ -156,6 +156,9 @@ pub struct DirectoryUser {
     pub online: bool,
     #[serde(default)]
     pub created_at: Option<String>,
+    /// Admins only ("" otherwise); Reserve Accounts assigns by it.
+    #[serde(default)]
+    pub phone: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -188,8 +191,26 @@ fn int_flag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool,
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "kebab-case")]
 pub enum UserAction {
-    CreateUser { username: String, employee_name: String, password: String, role: String, parent_id: Option<i64> },
-    UpdateUser { user_id: i64, username: String, employee_name: String, role: String, parent_id: Option<i64> },
+    CreateUser {
+        username: String,
+        employee_name: String,
+        password: String,
+        role: String,
+        parent_id: Option<i64>,
+        /// Set by admins only; left out = none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phone: Option<String>,
+    },
+    UpdateUser {
+        user_id: i64,
+        username: String,
+        employee_name: String,
+        role: String,
+        parent_id: Option<i64>,
+        /// Admins only; left out = unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phone: Option<String>,
+    },
     DeleteUser { user_id: i64 },
     EmployeeName { user_id: i64, employee_name: String },
     Maintenance { user_id: i64, locked: bool },
@@ -587,6 +608,21 @@ impl Client {
         Ok(saved.devices)
     }
 
+    /// Admin devices a Reserve Accounts sign-in is encrypted for (admins only).
+    pub async fn reserve_keys(&self, profile_id: i64) -> Result<Vec<RecipientKey>> {
+        self.recipient_keys(&format!("/api/app/reserve-keys?profile_id={profile_id}")).await
+    }
+
+    /// Stores the sign-in of an X profile moved to Reserve Accounts (owner 0 in the envelope).
+    pub async fn save_reserve_bundles(&self, profile_id: i64, bundles: &[OutgoingBundle]) -> Result<usize> {
+        self.save_bundles("/api/app/reserve-bundles", 0, profile_id, bundles).await
+    }
+
+    /// This device's copy of a Reserve Accounts sign-in.
+    pub async fn reserve_bundle(&self, profile_id: i64) -> Result<SessionBundle> {
+        Self::send(self.app_auth(self.http.get(self.url(&format!("/api/app/reserve-bundle?profile_id={profile_id}"))?))?).await
+    }
+
     /// This device's encrypted Discord session for `user_id`'s Discord account `profile_id`.
     pub async fn discord_session_bundle(&self, user_id: i64, profile_id: i64) -> Result<SessionBundle> {
         Self::send(self.app_auth(self.http.get(self.url(&format!("/api/client/discord-session-bundle?user_id={user_id}&profile_id={profile_id}"))?))?).await
@@ -640,7 +676,7 @@ mod tests {
 
     #[test]
     fn actions_use_the_server_names() {
-        let create = serde_json::to_value(UserAction::CreateUser { username: "u".into(), employee_name: "E".into(), password: "p".into(), role: "employee".into(), parent_id: Some(3) }).unwrap();
+        let create = serde_json::to_value(UserAction::CreateUser { username: "u".into(), employee_name: "E".into(), password: "p".into(), role: "employee".into(), parent_id: Some(3), phone: None }).unwrap();
         assert_eq!(create["action"], "create-user");
         assert_eq!(create["parent_id"], 3);
         let reset = serde_json::to_value(UserAction::ResetPassword { user_id: 4, password: "p".into(), current_password: None }).unwrap();

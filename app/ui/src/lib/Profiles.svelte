@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api, errorText, type AdminData, type AdminProfile } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import MoveDialog from './MoveDialog.svelte';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
   import TextDialog from './TextDialog.svelte';
@@ -18,7 +19,8 @@
     | { kind: 'create' }
     | { kind: 'rename'; profile: AdminProfile }
     | { kind: 'delete'; profile: AdminProfile }
-    | { kind: 'assign'; profile: AdminProfile };
+    | { kind: 'assign'; profile: AdminProfile }
+    | { kind: 'move'; profile: AdminProfile };
   let dialog = $state<Dialog | null>(null);
 
   // Assign dialog state
@@ -116,11 +118,12 @@
         <div class="tr">
           <span class="nm"><span class="dot"><Icon name="x" size={12} /></span>{p.name}</span>
           <span class="who" title={names.join(', ')}>
-            {#if names.length === 0}<span class="muted">Nobody</span>
+            {#if names.length === 0}<span class="muted">Reserve Accounts</span>
             {:else}{names.slice(0, 3).join(', ')}{#if names.length > 3}<span class="muted"> +{names.length - 3} more</span>{/if}{/if}
           </span>
           <span class="acts">
             <button class="btn small" onclick={() => openAssign(p)}><Icon name="users" size={15} /> Assign</button>
+            <button class="btn small" title="Move to another agent or to Reserve Accounts, with its sign-in" onclick={() => (dialog = { kind: 'move', profile: p })}><Icon name="send" size={15} /> Move</button>
             <button class="icon-btn" title="Rename" aria-label="Rename {p.name}" onclick={() => (dialog = { kind: 'rename', profile: p })}><Icon name="edit" size={16} /></button>
             <button class="icon-btn" title="Delete" aria-label="Delete {p.name}" onclick={() => (dialog = { kind: 'delete', profile: p })}><Icon name="trash" size={16} /></button>
           </span>
@@ -146,6 +149,8 @@
     text="This removes the profile from everyone it is assigned to and deletes its saved sessions on the server. This cannot be undone."
     onClose={() => (dialog = null)}
     onConfirm={async () => { await api.adminAction({ action: 'delete-profile', id: profile.id }); await load(); done(`“${profile.name}” was deleted.`); }} />
+{:else if dialog?.kind === 'move' && data}
+  <MoveDialog profile={dialog.profile} users={data.users} onClose={() => (dialog = null)} onDone={async m => { await load(); done(m); }} />
 {:else if dialog?.kind === 'assign'}
   {@const profile = dialog.profile}
   <Modal title="Assign “{profile.name}”" wide onClose={() => (dialog = null)}>

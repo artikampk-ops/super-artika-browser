@@ -963,6 +963,7 @@ fn main() {
             logins::forget_login,
             upkeep::report_activity,
             transfer::send_all_sessions,
+            transfer::move_profile,
             team::team_users,
             team::admin_data,
             team::user_workspace,

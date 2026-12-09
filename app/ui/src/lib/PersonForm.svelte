@@ -2,7 +2,7 @@
   import { untrack } from 'svelte';
   import { api, errorText, type DirectoryUser, type User } from './api';
   import Modal from './Modal.svelte';
-  import { creatableRoles, displayName, parentChoices, roleLabel } from './roles';
+  import { creatableRoles, displayName, isAdmin, parentChoices, roleLabel } from './roles';
 
   // Create a person, or edit one (name, username, role, manager). Same rules as 1.3.14's
   // User Management; the server checks them again.
@@ -20,12 +20,16 @@
     employeeName: editing?.employee_name ?? '',
     role: editing?.application_role && editing.application_role !== editing.role ? editing.application_role : (editing?.role ?? 'employee'),
     parentId: editing ? (editing.parent_id ?? null) : null,
+    phone: editing?.phone ?? '',
   }));
   let username = $state(start.username);
   let employeeName = $state(start.employeeName);
   let password = $state('');
   let role = $state(start.role);
   let parentId = $state<number | null>(start.parentId);
+  // Admins only: Reserve Accounts finds agents by it.
+  let phone = $state(start.phone);
+  const askPhone = $derived(isAdmin(actor.role));
   let busy = $state(false);
   let error = $state<string | null>(null);
 
@@ -49,10 +53,10 @@
     busy = true;
     try {
       if (editing) {
-        await api.userAction({ action: 'update-user', user_id: editing.id, username: username.trim(), employee_name: employeeName.trim(), role, parent_id: parentId });
+        await api.userAction({ action: 'update-user', user_id: editing.id, username: username.trim(), employee_name: employeeName.trim(), role, parent_id: parentId, ...(askPhone ? { phone: phone.trim() } : {}) });
         onDone(`${displayName({ username: username.trim(), employee_name: employeeName })} was updated.`, editing.id);
       } else {
-        const result = await api.userAction({ action: 'create-user', username: username.trim(), employee_name: employeeName.trim(), password, role, parent_id: parentId });
+        const result = await api.userAction({ action: 'create-user', username: username.trim(), employee_name: employeeName.trim(), password, role, parent_id: parentId, ...(askPhone ? { phone: phone.trim() } : {}) });
         onDone(`${displayName({ username: username.trim(), employee_name: employeeName })} was added.`, result.id);
       }
     } catch (err) {
@@ -73,6 +77,12 @@
       <label for="pf-name">Employee name</label>
       <input id="pf-name" bind:value={employeeName} maxlength="200" />
     </div>
+    {#if askPhone}
+      <div class="field">
+        <label for="pf-phone">Phone number <span class="hint">(optional)</span></label>
+        <input id="pf-phone" type="tel" bind:value={phone} maxlength="32" placeholder="e.g. +92 300 1234567" />
+      </div>
+    {/if}
     {#if !editing}
       <div class="field">
         <label for="pf-password">Password</label>

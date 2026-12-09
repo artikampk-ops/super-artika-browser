@@ -180,7 +180,7 @@ pub async fn search_index(state: State<'_, AppState>) -> Result<Vec<IndexEntry>,
         let c = s.current.as_ref().ok_or("Not signed in")?;
         (c.user.clone(), c.user.role.clone(), c.workspace.clone())
     };
-    let me_entry = DirectoryUser { id: me.id, username: me.username.clone(), employee_name: me.employee_name.clone(), role: role.clone(), application_role: None, parent_id: me.parent_id, maintenance: false, online: true, created_at: None };
+    let me_entry = DirectoryUser { id: me.id, username: me.username.clone(), employee_name: me.employee_name.clone(), role: role.clone(), application_role: None, parent_id: me.parent_id, maintenance: false, online: true, created_at: None, phone: None };
     let mut out = Vec::new();
     entries_of(&own, &me_entry, &mut out);
     if matches!(role.as_str(), "admin" | "super_admin") {
