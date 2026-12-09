@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, errorText, events, pageKey, type DirectoryUser, type PageKind, type SessionView, type TransferProgress, type Workspace } from './api';
+  import { api, errorText, events, pageKey, type DirectoryUser, type FollowCounts, type PageKind, type SessionView, type TransferProgress, type Workspace } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import LoginDialog from './LoginDialog.svelte';
   import Icon from './Icon.svelte';
@@ -91,6 +91,29 @@
   const selected = $derived(selectedId === null ? null : (byId.get(selectedId) ?? null));
   const childrenOf = (id: number | null) => people.filter(p => (p.parent_id ?? null) === id || (id === null && p.parent_id != null && !byId.has(p.parent_id))).sort(byRank);
   const roots = $derived(admin ? childrenOf(null) : people.filter(p => p.id === me.id));
+
+  // Following counter for the selected person: their own follows, and their team's if
+  // anyone reports to them (the server counts the viewer's whole branch; this picks it out).
+  let follows = $state<FollowCounts | null>(null);
+  async function loadFollows() {
+    follows = await api.followCounts().catch(() => follows);
+  }
+  const personFollows = $derived.by(() => {
+    if (!follows || !selected) return null;
+    const counts = new Map(follows.members.map(m => [m.user_id, m]));
+    const team: number[] = [];
+    const stack = childrenOf(selected.id).map(k => k.id);
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (team.includes(id)) continue;
+      team.push(id);
+      stack.push(...childrenOf(id).map(k => k.id));
+    }
+    const own = counts.get(selected.id);
+    const sum = (key: 'today' | 'total') => team.reduce((n, id) => n + (counts.get(id)?.[key] ?? 0), own?.[key] ?? 0);
+    return { today: own?.today ?? 0, total: own?.total ?? 0, team: team.length ? { today: sum('today'), total: sum('total') } : null };
+  });
+
   const matches = $derived.by(() => {
     const q = query.trim().toLowerCase();
     if (!q) return [];
@@ -252,7 +275,9 @@
     });
     // Online dots: the server counts anyone seen in the last 75 s.
     const timer = setInterval(load, 30_000);
-    return () => clearInterval(timer);
+    void loadFollows();
+    const followTimer = setInterval(loadFollows, 15_000);
+    return () => { clearInterval(timer); clearInterval(followTimer); };
   });
 </script>
 
@@ -336,6 +361,17 @@
           {#if canDelete(me, p)}<button class="btn small danger" onclick={() => remove(p)}><Icon name="trash" size={15} /> Delete</button>{/if}
         </div>
       </header>
+
+      {#if personFollows}
+        <div class="follow-cards" aria-label="Following counter for {displayName(p)}">
+          <div class="follow-card"><span>Following Today</span><strong>{personFollows.today}</strong></div>
+          <div class="follow-card"><span>Total Following</span><strong>{personFollows.total}</strong></div>
+          {#if personFollows.team}
+            <div class="follow-card team"><span>Team Today</span><strong>{personFollows.team.today}</strong></div>
+            <div class="follow-card team"><span>Team Total</span><strong>{personFollows.team.total}</strong></div>
+          {/if}
+        </div>
+      {/if}
 
       <section class="card">
         <div class="sec-head">
@@ -437,6 +473,11 @@
 <style>
   .people { height: 100%; display: grid; grid-template-columns: 320px 1fr; min-height: 0; }
   .people.focused { grid-template-columns: 1fr; }
+  .follow-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .follow-card { display: grid; gap: 4px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
+  .follow-card span { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .follow-card strong { font-family: var(--disp); font-size: 24px; color: var(--accent); }
+  .follow-card.team strong { color: var(--text); }
   .back { justify-self: start; }
   .dir { display: grid; grid-template-rows: auto auto auto 1fr; gap: 10px; padding: 22px 14px 12px 20px; border-right: 1px solid var(--line); min-height: 0; }
   .dir-head { display: flex; align-items: center; justify-content: space-between; }
