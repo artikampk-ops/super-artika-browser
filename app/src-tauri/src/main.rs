@@ -969,7 +969,8 @@ fn main() {
             team::search_index,
             team::user_action,
             team::admin_action,
-            follows::follow_counts
+            follows::follow_counts,
+            follows::follow_report
         ])
         .run(context)
         .expect("error while running Super ARTIKA");

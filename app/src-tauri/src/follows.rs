@@ -8,7 +8,7 @@
 //! was made; if they sign out before it is sent, it is dropped.
 
 use crate::AppState;
-use artika_api::{ApiError, Follow, FollowCounts, MAX_FOLLOWS_PER_REQUEST};
+use artika_api::{ApiError, Follow, FollowCounts, FollowReport, MAX_FOLLOWS_PER_REQUEST};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
@@ -84,6 +84,18 @@ pub async fn follow_counts(state: State<'_, AppState>, utc_offset_minutes: i32) 
     let api = state.api.lock().await.clone();
     api.follow_counts(utc_offset_minutes).await.map_err(|e| match e {
         ApiError::Server { status: 404, .. } => "The following counter is not on the ARTIKA server yet.".to_string(),
+        ApiError::Network(_) => "Can't reach the ARTIKA server. Check the internet connection.".to_string(),
+        other => other.to_string(),
+    })
+}
+
+/// The following report for one work day ("2026-12-09": 11:00 that day to 11:00 the next,
+/// local time) for the signed-in user's team (everyone, for admins).
+#[tauri::command]
+pub async fn follow_report(state: State<'_, AppState>, date: String, utc_offset_minutes: i32) -> Result<FollowReport, String> {
+    let api = state.api.lock().await.clone();
+    api.follow_report(&date, utc_offset_minutes).await.map_err(|e| match e {
+        ApiError::Server { status: 404, .. } => "The following report is not on the ARTIKA server yet.".to_string(),
         ApiError::Network(_) => "Can't reach the ARTIKA server. Check the internet connection.".to_string(),
         other => other.to_string(),
     })
