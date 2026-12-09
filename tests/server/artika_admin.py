@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import calendar
+import datetime
 import hashlib
 import html
 import ipaddress
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -31,6 +34,26 @@ PASSWORD_ITERATIONS = 310_000
 # Following counter: follows per report, and how old a follow kept back offline may be.
 FOLLOWS_PER_REQUEST = 100
 FOLLOW_MAX_AGE = 7 * 86400
+# The work day (the 7 PM - 11 AM shift) runs from 11:00 to 11:00 local time; the following
+# counter starts again at 11:00. A day is named after the date it starts on.
+WORK_DAY_START = 11 * 3600
+ROOM_CODE = re.compile(r"^([A-Za-z]+-\d+)")
+
+
+def follow_shift(offset_minutes: int) -> int:
+    """The caller's UTC offset in seconds (east positive), within real time zones."""
+    return max(-840, min(840, offset_minutes)) * 60
+
+
+def work_day_start(moment: int, shift: int) -> int:
+    """When the work day containing `moment` started (UTC seconds)."""
+    return (moment + shift - WORK_DAY_START) // 86400 * 86400 + WORK_DAY_START - shift
+
+
+def room_code(username: str) -> str:
+    """The room an agent sits in, from their username: ST-001SE01 -> ST-001. "" if none."""
+    match = ROOM_CODE.match(username or "")
+    return match.group(1).upper() if match else ""
 
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
@@ -775,12 +798,13 @@ class Store:
             return {"success": True, "recorded": recorded}
 
     def follow_counts_for_session(self, token: str, device_token: str, offset_minutes: int) -> dict[str, Any] | None:
-        """Follows by the signed-in user's branch (everyone, for admins): in all, today, per
-        person, and per day for the last 14 days. Days are counted in the caller's local time
-        (offset_minutes east of UTC, as the PC reports it)."""
-        shift = max(-840, min(840, offset_minutes)) * 60
-        moment = now()
-        today_start = (moment + shift) // 86400 * 86400 - shift
+        """Follows by the signed-in user's branch (everyone, for admins): in all, in the
+        current work day ("today"), per person, and per work day for the last 14. A work day
+        runs from 11:00 to 11:00 in the caller's local time (offset_minutes east of UTC, as
+        the PC reports it) and is named after the date it starts on, so the 7 PM - 11 AM
+        shift is one day and the counter starts again at 11 AM. Nothing is deleted."""
+        shift = follow_shift(offset_minutes)
+        today_start = work_day_start(now(), shift)
         since = today_start - 13 * 86400
         with self.connect() as conn:
             actor = self._app_actor(conn, token, device_token)
@@ -804,7 +828,7 @@ class Store:
                 for row in conn.execute(
                     f"""SELECT date(followed_at + ?, 'unixepoch') AS day, COUNT(*) FROM follows
                         {day_scope} followed_at >= ? GROUP BY day ORDER BY day""",
-                    [shift, *params, since],
+                    [shift - WORK_DAY_START, *params, since],
                 )
             ]
             return {
@@ -812,6 +836,90 @@ class Store:
                 "today": sum(m["today"] for m in members),
                 "members": members,
                 "days": days,
+            }
+
+    def follow_report_for_session(self, token: str, device_token: str, day: str, offset_minutes: int) -> dict[str, Any] | None:
+        """The following report for one work day (see follow_counts_for_session), for the
+        caller's branch (everyone, for admins): each person with their agent code (username),
+        room code, team leader, total, and follows per X profile (ID); plus room totals.
+        Returns {"error": ...} for a bad date."""
+        try:
+            date = datetime.date.fromisoformat(day)
+        except (TypeError, ValueError):
+            return {"error": "Choose a date as YYYY-MM-DD"}
+        shift = follow_shift(offset_minutes)
+        start = calendar.timegm(date.timetuple()) + WORK_DAY_START - shift
+        end = start + 86400
+        with self.connect() as conn:
+            actor = self._app_actor(conn, token, device_token)
+            if not actor:
+                return None
+            admin = actor["role"] in {"admin", "super_admin"}
+            visible = (
+                [row[0] for row in conn.execute("SELECT id FROM users")] if admin else self._branch_ids(conn, actor["id"])
+            )
+            marks = ",".join("?" for _ in visible)
+            users = {
+                row["id"]: row
+                for row in conn.execute(
+                    f"SELECT id, username, employee_name, role, parent_id FROM users WHERE id IN ({marks})", visible
+                )
+            } if visible else {}
+            parents = {row[0]: (row[1], row[2]) for row in conn.execute("SELECT id, parent_id, role FROM users")}
+
+            def team_lead(user_id: int) -> int | None:
+                seen, current = set(), parents.get(user_id, (None, None))[0]
+                while current is not None and current not in seen:
+                    seen.add(current)
+                    parent, role = parents.get(current, (None, None))
+                    if role == "team_lead":
+                        return current
+                    current = parent
+                return None
+
+            per_profile: dict[int, list[dict[str, Any]]] = {}
+            if users:
+                for row in conn.execute(
+                    f"""SELECT f.user_id, f.profile_id, COALESCE(p.name, 'Removed ID'), COUNT(*) FROM follows f
+                          LEFT JOIN profiles p ON p.id = f.profile_id
+                         WHERE f.user_id IN ({marks}) AND f.followed_at >= ? AND f.followed_at < ?
+                         GROUP BY f.user_id, f.profile_id ORDER BY COUNT(*) DESC""",
+                    [*visible, start, end],
+                ):
+                    per_profile.setdefault(row[0], []).append({"profile_id": row[1], "name": row[2], "count": row[3]})
+            members = []
+            for uid, user in users.items():
+                profiles = per_profile.get(uid, [])
+                if user["role"] in {"admin", "super_admin"} and not profiles:
+                    continue
+                members.append({
+                    "user_id": uid,
+                    "username": user["username"],
+                    "employee_name": user["employee_name"] or "",
+                    "role": user["role"],
+                    "room": room_code(user["username"]),
+                    "team_lead_id": uid if user["role"] == "team_lead" else team_lead(uid),
+                    "total": sum(p["count"] for p in profiles),
+                    "profiles": profiles,
+                })
+            members.sort(key=lambda m: (-m["total"], m["username"].lower()))
+            rooms: dict[str, int] = {}
+            for m in members:
+                rooms[m["room"]] = rooms.get(m["room"], 0) + m["total"]
+            return {
+                "date": date.isoformat(),
+                "start": start,
+                "end": end,
+                "total": sum(m["total"] for m in members),
+                "members": members,
+                "rooms": [{"room": r, "total": t} for r, t in sorted(rooms.items())],
+                "team_leads": [
+                    {"user_id": u["id"], "username": u["username"], "employee_name": u["employee_name"] or ""}
+                    for u in conn.execute(
+                        f"SELECT id, username, employee_name FROM users WHERE id IN ({','.join('?' for _ in leads)}) ORDER BY username",
+                        leads,
+                    )
+                ] if (leads := sorted({m["team_lead_id"] for m in members if m["team_lead_id"] is not None})) else [],
             }
 
     def revoke_session(self, token: str) -> None:
@@ -2219,6 +2327,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.FORBIDDEN, {"error": "Sign-in required"})
                 return
             self.send_json(HTTPStatus.OK, counts)
+            return
+        if path == "/api/app/follow-report":
+            if not self.is_secure_request():
+                self.send_json(HTTPStatus.UPGRADE_REQUIRED, {"error": "HTTPS is required"})
+                return
+            auth = self.headers.get("Authorization", "")
+            scheme, _, token = auth.partition(" ")
+            query = parse_qs(parsed.query)
+            try:
+                offset = int(query.get("tz_offset", ["0"])[-1])
+            except ValueError:
+                offset = 0
+            report = self.store.follow_report_for_session(
+                token, self.headers.get("X-ARTIKA-Device", ""), query.get("date", [""])[-1], offset
+            ) if scheme == "Bearer" else None
+            if report is None:
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Sign-in required"})
+            elif "error" in report:
+                self.send_json(HTTPStatus.BAD_REQUEST, report)
+            else:
+                self.send_json(HTTPStatus.OK, report)
             return
         if path == "/api/app/admin/data":
             if not self.is_secure_request():

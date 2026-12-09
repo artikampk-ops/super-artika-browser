@@ -297,6 +297,13 @@ async fn team_and_admin_actions() {
     assert_eq!(counts.members, vec![MemberFollows { user_id: lead_id, total: 1, today: 1 }]);
     assert_eq!(counts.days.iter().map(|d| d.count).sum::<i64>(), 1);
     assert_eq!(admin.follow_counts(-300).await.unwrap().today, 1);
+    // The day's report: the lead, the ID the follow came from, and the work day it is filed under.
+    let report = lead.follow_report(&counts.days[0].day, 300).await.unwrap();
+    assert_eq!(report.total, 1);
+    let row = report.members.iter().find(|m| m.user_id == lead_id).expect("lead in the report");
+    assert_eq!((row.username.as_str(), row.team_lead_id, row.total), ("contract-lead", Some(lead_id), 1));
+    assert_eq!(row.profiles.iter().map(|p| (p.profile_id, p.count)).collect::<Vec<_>>(), vec![(Some(profile_id), 1)]);
+    assert!(matches!(lead.follow_report("not-a-date", 300).await, Err(ApiError::Rejected { .. })));
 
     // Clean-up actions.
     admin.admin_action(&AdminAction::DeleteDiscordAccount { user_id: employee_id, id: discord_id }).await.unwrap();

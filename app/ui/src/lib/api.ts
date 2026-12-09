@@ -98,6 +98,28 @@ export interface FollowCounts {
   days: { day: string; count: number }[];
 }
 
+/** One work day's following report (11:00 that day to 11:00 the next, local time). */
+export interface FollowReport {
+  date: string;
+  start: number;
+  end: number;
+  total: number;
+  members: {
+    user_id: number;
+    /** The agent code. */
+    username: string;
+    employee_name: string;
+    role: Role;
+    /** "ST-001" for ST-001SE01; "" when the username has none. */
+    room: string;
+    team_lead_id: number | null;
+    total: number;
+    profiles: { profile_id: number | null; name: string; count: number }[];
+  }[];
+  rooms: { room: string; total: number }[];
+  team_leads: { user_id: number; username: string; employee_name: string }[];
+}
+
 export interface AdminProfile {
   id: number;
   name: string;
@@ -229,6 +251,8 @@ export const api = {
   adminData: () => invoke<AdminData>('admin_data'),
   /** Follows by the signed-in user's team (everyone, for admins); "today" is the PC's local day. */
   followCounts: () => invoke<FollowCounts>('follow_counts', { utcOffsetMinutes: -new Date().getTimezoneOffset() }),
+  /** The following report for the work day starting at 11:00 on `date` (YYYY-MM-DD). */
+  followReport: (date: string) => invoke<FollowReport>('follow_report', { date, utcOffsetMinutes: -new Date().getTimezoneOffset() }),
   userWorkspace: (userId: number) => invoke<Workspace>('user_workspace', { userId }),
   /** Every X profile and Discord account the signed-in user can reach (own, branch, or all for admins). */
   searchIndex: () => invoke<IndexEntry[]>('search_index'),

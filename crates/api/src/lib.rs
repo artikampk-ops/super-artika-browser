@@ -1,7 +1,7 @@
 //! Client for the ARTIKA control-plane server that 1.3.14 already uses
 //! (`server/artika_admin.py` in artika-control-plane). Apart from the following counter
-//! (`/api/app/follows`, `/api/app/follow-counts`), this crate speaks the same endpoints,
-//! headers and JSON.
+//! (`/api/app/follows`, `/api/app/follow-counts`, `/api/app/follow-report`), this crate
+//! speaks the same endpoints, headers and JSON.
 //!
 //! Auth headers, as on the server:
 //! - device calls: `Authorization: Device <device token>`
@@ -289,6 +289,56 @@ pub struct FollowCounts {
     pub days: Vec<DayFollows>,
 }
 
+/// Follows made from one X profile (ID) in a report.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct ProfileFollows {
+    pub profile_id: Option<i64>,
+    pub name: String,
+    pub count: i64,
+}
+
+/// One person in a day's following report.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct ReportMember {
+    pub user_id: i64,
+    /// The agent code.
+    pub username: String,
+    #[serde(default)]
+    pub employee_name: String,
+    pub role: String,
+    /// "ST-001" for ST-001SE01; empty when the username has none.
+    pub room: String,
+    pub team_lead_id: Option<i64>,
+    pub total: i64,
+    pub profiles: Vec<ProfileFollows>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct RoomFollows {
+    pub room: String,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct ReportLead {
+    pub user_id: i64,
+    pub username: String,
+    #[serde(default)]
+    pub employee_name: String,
+}
+
+/// The following report for one work day (11:00 to 11:00 local time).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct FollowReport {
+    pub date: String,
+    pub start: i64,
+    pub end: i64,
+    pub total: i64,
+    pub members: Vec<ReportMember>,
+    pub rooms: Vec<RoomFollows>,
+    pub team_leads: Vec<ReportLead>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Health {
 
@@ -466,6 +516,14 @@ impl Client {
     /// decides where "today" starts.
     pub async fn follow_counts(&self, utc_offset_minutes: i32) -> Result<FollowCounts> {
         Self::send(self.app_auth(self.http.get(self.url(&format!("/api/app/follow-counts?tz_offset={utc_offset_minutes}"))?))?).await
+    }
+
+    /// The following report for the work day named `date` ("2026-12-09": 11:00 that day to
+    /// 11:00 the next, local time) for the signed-in user's branch.
+    pub async fn follow_report(&self, date: &str, utc_offset_minutes: i32) -> Result<FollowReport> {
+        let mut url = self.url("/api/app/follow-report")?;
+        url.query_pairs_mut().append_pair("date", date).append_pair("tz_offset", &utc_offset_minutes.to_string());
+        Self::send(self.app_auth(self.http.get(url))?).await
     }
 
     /// Users, profiles with their assignments, and Discord accounts. Admins only.
