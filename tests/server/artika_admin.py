@@ -473,19 +473,28 @@ class SheetSync:
         return self.token
 
     def sync(self) -> None:
+        """Rewrites the all-accounts tab and one tab per room (plus Reserve). Other tabs of
+        the spreadsheet are never touched."""
         from urllib.parse import quote
 
-        rows = [SHEET_HEADER] + self.store.sheet_rows()
+        tabs = {self.tab: [SHEET_HEADER] + self.store.sheet_rows()}
+        for title, rows in self.store.sheet_room_tabs().items():
+            if title != self.tab:
+                tabs[title] = rows
         base = f"https://sheets.googleapis.com/v4/spreadsheets/{quote(self.sheet_id)}"
         sheet = self._request("GET", f"{base}?fields=sheets.properties.title")
         titles = {s["properties"]["title"] for s in sheet.get("sheets", [])}
-        if self.tab not in titles:
-            self._request("POST", f"{base}:batchUpdate", {"requests": [{"addSheet": {"properties": {"title": self.tab}}}]})
-        tab = quote(f"'{self.tab}'", safe="")
-        self._request("POST", f"{base}/values/{tab}:clear", {})
-        self._request("PUT", f"{base}/values/{tab}!A1?valueInputOption=RAW", {"values": rows})
+        missing = [title for title in tabs if title not in titles]
+        if missing:
+            self._request("POST", f"{base}:batchUpdate", {"requests": [{"addSheet": {"properties": {"title": t}}} for t in missing]})
+        ranges = [f"'{title}'" for title in tabs]
+        self._request("POST", f"{base}/values:batchClear", {"ranges": ranges})
+        self._request("POST", f"{base}/values:batchUpdate", {
+            "valueInputOption": "RAW",
+            "data": [{"range": f"'{title}'!A1", "values": rows} for title, rows in tabs.items()],
+        })
         self.last_sync = now()
-        self.rows = len(rows) - 1
+        self.rows = len(tabs[self.tab]) - 1
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -1682,6 +1691,49 @@ class Store:
                 a["name"],
             ])
         return rows
+
+    ROOM_SHEET_HEADER = ["Agent Name", "Agent Code", "X Username", "X Password", "2-Factor", "2FA Secret", "Account Status", "ARTIKA ID"]
+
+    def sheet_room_tabs(self) -> dict[str, list[list[str]]]:
+        """One Google Sheet tab per room (and one for Reserve): the room's agents one under
+        another, each with their IDs, a blank row between agents. Secure references only."""
+        with self.connect() as conn:
+            accounts = [a for a in self._account_rows(conn) if a["type"] != "Deleted"]
+        rooms: dict[str, dict[str, dict[str, Any]]] = {}
+        reserve: list[dict[str, Any]] = []
+        for a in accounts:
+            if not a["agents"]:
+                reserve.append(a)
+            for g in a["agents"]:
+                agent = rooms.setdefault(g["room"] or "No room", {}).setdefault(g["username"], {"agent": g, "ids": []})
+                agent["ids"].append(a)
+
+        def line(a: dict[str, Any]) -> list[str]:
+            ref = f"Saved in ARTIKA (ref P{a['profile_id']})"
+            return [
+                f"@{a['x_username']}" if a["x_username"] else "",
+                ref if a["has_x_password"] else "",
+                "Enabled" if a["has_2fa"] else "Off",
+                ref if a["has_2fa"] else "",
+                a["status"],
+                a["name"],
+            ]
+
+        stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+        tabs: dict[str, list[list[str]]] = {}
+        for room in sorted(rooms, key=lambda r: (r == "No room", r)):
+            rows = [[f"{room}", f"{len(rooms[room])} agents", f"updated {stamp}"], self.ROOM_SHEET_HEADER]
+            for username in sorted(rooms[room], key=lambda u: (rooms[room][u]["agent"]["employee_name"] or u).lower()):
+                agent = rooms[room][username]
+                rows.append([])
+                for i, a in enumerate(sorted(agent["ids"], key=lambda a: a["name"].lower())):
+                    who = [agent["agent"]["employee_name"] or username, username] if i == 0 else ["", ""]
+                    rows.append(who + line(a))
+            tabs[room] = rows
+        rows = [["Reserve", f"{len(reserve)} IDs", f"updated {stamp}"], self.ROOM_SHEET_HEADER, []]
+        rows += [["", ""] + line(a) for a in sorted(reserve, key=lambda a: a["name"].lower())]
+        tabs["Reserve"] = rows
+        return tabs
 
     # ---------- Reserve Accounts: X profiles assigned to nobody, sign-in kept for admins ----------
 

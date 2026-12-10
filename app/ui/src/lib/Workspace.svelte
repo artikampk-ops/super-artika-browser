@@ -385,6 +385,7 @@
   <section class="main">
     <div class="strip">
       {#if active}
+        <button class="btn small back-page" onclick={() => show(view)} title={view === 'person' && person ? `Back to ${displayName(person)}’s page` : 'Back to the page you opened this ID from'}><Icon name="back" size={15} /> Back</button>
         <button class="icon-btn pin" class:on={sidePinned} onclick={() => setPinned(!sidePinned)} aria-label={sidePinned ? 'Unpin the left bar' : 'Pin the left bar open'} title={sidePinned ? 'Unpin the left bar (it then opens when the mouse touches the left edge)' : 'Keep the left bar open'}><Icon name={sidePinned ? 'pin' : 'menu'} size={16} /></button>
         <span class="who-tab"><span class="dot {active.kind}"><Icon name={active.kind === 'x' ? 'x' : 'discord'} size={11} /></span>{active.name}{#if active.ownerName}<span class="chip accent">{active.ownerName}</span>{/if}</span>
         <div class="tabs" role="tablist">
@@ -509,6 +510,7 @@
   .main { display: grid; grid-template-rows: 40px 46px 1fr; min-width: 0; min-height: 0; }
   .strip { display: flex; align-items: end; gap: 10px; padding: 0 10px 0 14px; background: var(--chrome); min-width: 0; }
   .screen { font-family: var(--disp); align-self: center; }
+  .back-page { flex: none; align-self: center; }
   .who-tab { flex: none; align-self: center; display: flex; align-items: center; gap: 8px; font-weight: 700; max-width: 260px; white-space: nowrap; overflow: hidden; }
   .who-tab .dot { width: 20px; height: 20px; }
   .tabs { flex: 1; min-width: 0; display: flex; align-items: end; gap: 2px; overflow: hidden; }
