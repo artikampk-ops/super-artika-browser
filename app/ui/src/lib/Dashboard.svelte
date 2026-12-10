@@ -36,9 +36,10 @@
     const byDay = new Map((follows?.days ?? []).map(d => [d.day, d.count]));
     const pad = (n: number) => String(n).padStart(2, '0');
     return Array.from({ length: 14 }, (_, i) => {
-      const d = new Date(Date.now() - 11 * 3600_000);
-      d.setDate(d.getDate() - (13 - i));
-      const day = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      // Pakistan time (UTC+5), as on the server: a PC with a wrong time zone must not shift it.
+      const d = new Date(Date.now() + (5 - 11) * 3600_000);
+      d.setUTCDate(d.getUTCDate() - (13 - i));
+      const day = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
       return { day, count: byDay.get(day) ?? 0 };
     });
   });

@@ -41,9 +41,19 @@ WORK_DAY_START = 11 * 3600
 ROOM_CODE = re.compile(r"^([A-Za-z]+-\d+)")
 
 
+# The office's time zone for the work day, in minutes east of UTC (Pakistan, UTC+5, no
+# daylight saving). Fixed on the server: a PC whose time zone is set wrong (clock set by
+# hand) must not move the 11 AM reset to another hour.
+
+
 def follow_shift(offset_minutes: int) -> int:
-    """The caller's UTC offset in seconds (east positive), within real time zones."""
-    return max(-840, min(840, offset_minutes)) * 60
+    """The work day's UTC offset in seconds (east positive): the office's (Pakistan time),
+    whatever the caller's PC reports (`offset_minutes` is ignored)."""
+    try:
+        minutes = int(os.environ.get("ARTIKA_WORK_DAY_UTC_OFFSET_MINUTES", "") or 300)
+    except ValueError:
+        minutes = 300
+    return max(-840, min(840, minutes)) * 60
 
 
 def work_day_start(moment: int, shift: int) -> int:
