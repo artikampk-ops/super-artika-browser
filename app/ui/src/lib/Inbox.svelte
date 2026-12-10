@@ -1,16 +1,28 @@
 <script lang="ts">
-  import { api, type InboxView, type Notice } from './api';
+  import { onMount } from 'svelte';
+  import { api, pageKey, type IndexEntry, type InboxView, type Notice } from './api';
   import Icon from './Icon.svelte';
+  import { passesNoticeFilter, type NoticeFilter } from './noticeFilter';
 
-  // Notifications from all profiles (1.3.14's bell). Shown as a screen of its own, since
-  // pages are drawn above the shell.
-  let { inbox, profileName, onOpen }: {
+  // Notifications from all profiles (1.3.14's bell), shown as a screen of its own, since
+  // pages are drawn above the shell. Team leaders, sales heads and admins also get their
+  // team's IDs here and choose what they see and what pops up: their own IDs only, all
+  // rooms, or one ID; X and Discord separately.
+  let { inbox, profileName, onOpen, me, manager, filter = $bindable() }: {
     inbox: InboxView;
     profileName: (n: Notice) => string;
     onOpen: (n: Notice) => void;
+    me: number;
+    manager: boolean;
+    filter: NoticeFilter;
   } = $props();
 
-  const unread = $derived(inbox.items.filter(n => !n.read).length);
+  const shown = $derived(inbox.items.filter(n => passesNoticeFilter(n, filter, me)));
+  const unread = $derived(shown.filter(n => !n.read).length);
+
+  // IDs for "Specific ID": own and the team's, as the ID search knows them.
+  let ids = $state<IndexEntry[]>([]);
+  const pickable = $derived(ids.filter(e => (e.kind === 'x' ? filter.x : filter.discord)));
 
   function ago(at: number) {
     const s = Math.max(0, Math.round((Date.now() - at) / 1000));
@@ -24,33 +36,67 @@
     void api.inboxRead(n.id);
     onOpen(n);
   }
+
+  /** Marks read only the notifications shown now. */
+  function readShown() {
+    for (const n of shown) if (!n.read) void api.inboxRead(n.id);
+  }
+
+  onMount(() => {
+    if (manager) void api.searchIndex().then(list => (ids = list)).catch(() => {});
+  });
 </script>
 
 <section class="inbox">
   <header>
     <div>
       <h2>Notifications</h2>
-      <p class="muted">{unread ? `${unread} unread` : 'All caught up'} · from every profile</p>
+      <p class="muted">{unread ? `${unread} unread` : 'All caught up'} · {manager ? ({ mine: 'my IDs only', all: 'all rooms', id: 'one ID' })[filter.mode] : 'from every profile'}</p>
     </div>
     <div class="tools">
-      <button class="btn small" disabled={!unread} onclick={() => api.inboxRead()}><Icon name="check" size={15} /> Mark all read</button>
+      <button class="btn small" disabled={!unread} onclick={readShown}><Icon name="check" size={15} /> Mark all read</button>
       <button class="btn small" disabled={!inbox.items.length} onclick={() => api.inboxClear()}><Icon name="trash" size={15} /> Clear</button>
     </div>
   </header>
 
-  {#if inbox.items.length === 0}
+  <div class="filters" aria-label="Which notifications to show and pop up">
+    {#if manager}
+      <div class="seg" role="group" aria-label="Whose IDs">
+        <button class:on={filter.mode === 'mine'} onclick={() => (filter = { ...filter, mode: 'mine' })}>My IDs only</button>
+        <button class:on={filter.mode === 'all'} onclick={() => (filter = { ...filter, mode: 'all' })}>All rooms</button>
+        <button class:on={filter.mode === 'id'} onclick={() => (filter = { ...filter, mode: 'id' })}>Specific ID</button>
+      </div>
+      {#if filter.mode === 'id'}
+        <select aria-label="ID" value={filter.id} onchange={e => (filter = { ...filter, id: e.currentTarget.value })}>
+          <option value="">Choose an ID…</option>
+          {#each pickable as e (pageKey(e.owner, e.kind, e.profile))}
+            <option value={pageKey(e.owner, e.kind, e.profile)}>{e.kind === 'x' ? 'X' : 'Discord'} · {e.name}{e.owner === me ? '' : ` · ${e.owner_name || e.owner_username}`}</option>
+          {/each}
+        </select>
+      {/if}
+    {/if}
+    <div class="seg" role="group" aria-label="Sources">
+      <button class:on={filter.x} title="X notifications" onclick={() => (filter = { ...filter, x: !filter.x })}><Icon name="x" size={13} /> X</button>
+      <button class:on={filter.discord} title="Discord notifications" onclick={() => (filter = { ...filter, discord: !filter.discord })}><Icon name="discord" size={13} /> Discord</button>
+    </div>
+  </div>
+
+  {#if shown.length === 0}
     <div class="empty">
       <Icon name="bell" size={34} />
-      <p class="muted">Nothing yet. New X and Discord notifications appear here, also from profiles that aren’t open.</p>
+      <p class="muted">
+        {#if inbox.items.length}Nothing matches this choice.
+        {:else}Nothing yet. New X and Discord notifications appear here, also from profiles that aren’t open{manager ? ', and from your team’s IDs' : ''}.{/if}
+      </p>
     </div>
   {:else}
     <ul>
-      {#each inbox.items as n (n.id)}
+      {#each shown as n (n.id)}
         <li class:unread={!n.read}>
           <button class="main" onclick={() => open(n)}>
             <span class="dot {n.kind}"><Icon name={n.kind === 'x' ? 'x' : 'discord'} size={12} /></span>
             <span class="text">
-              <span class="top"><strong>{profileName(n)}</strong><span class="muted">{ago(n.at)}</span></span>
+              <span class="top"><strong>{profileName(n)}</strong>{#if n.team}<span class="chip">{n.room || 'Team'}</span>{/if}<span class="muted">{ago(n.at)}</span></span>
               <span class="title">{n.title}</span>
               {#if n.body}<span class="muted body">{n.body}</span>{/if}
             </span>
@@ -68,6 +114,12 @@
   header h2 { font-size: 22px; }
   header p { margin: 4px 0 0; }
   .tools { display: flex; gap: 8px; }
+  .filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: 10px; overflow: hidden; }
+  .seg button { border: 0; background: var(--card); color: var(--muted); padding: 7px 12px; font-size: 13px; display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+  .seg button + button { border-left: 1px solid var(--line-2); }
+  .seg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .filters select { height: 34px; border-radius: 10px; border: 1px solid var(--line-2); background: var(--field); color: var(--text); padding: 0 10px; max-width: 360px; }
   .empty { margin-top: 10vh; display: grid; justify-items: center; gap: 10px; text-align: center; color: var(--muted); }
   ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-width: 760px; }
   li { display: flex; align-items: center; gap: 6px; padding-right: 8px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }

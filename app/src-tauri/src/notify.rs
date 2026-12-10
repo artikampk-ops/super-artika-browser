@@ -1,4 +1,4 @@
-//! Notifications inbox (as 1.3.14: in the app only, no system pop-ups).
+//! Notifications inbox (in the app only, no Windows pop-ups).
 //!
 //! Sources:
 //! - Loaded pages: the page's own notifications (inject.js hooks `Notification`), picked
@@ -10,6 +10,11 @@
 //!   seen elsewhere), so its first answer after a profile goes offline is only a baseline:
 //!   a notice is added only when the count rises above X's own earlier answer. (Comparing
 //!   it with the page title made the same phantom notice come back every time.)
+//!
+//! - Team members' IDs (team leaders, sales heads, admins): their PCs send each new
+//!   notification to the server; this PC reads the team's every 15 s (start_team_feed).
+//!
+//! Each new notification also goes to the shell as "notice-popup" (a pop-up in the top bar).
 //!
 //! The inbox holds at most 200 items per signed-in user and drops repeats within 15 s.
 
@@ -26,6 +31,11 @@ const TICK: Duration = Duration::from_secs(4);
 const COOKIE_TICKS: u64 = 15;
 /// Every 22 ticks (~90 s): check suspended X profiles.
 const BACKGROUND_TICKS: u64 = 22;
+/// The team feed: own notifications sent and the team's read every 15 s.
+const TEAM_EVERY: Duration = Duration::from_secs(15);
+/// Own notifications kept while the server can't be reached.
+const OUTBOX_KEEP: usize = 200;
+const MANAGER_ROLES: [&str; 5] = ["sales_head", "team_lead", "assistant_team_lead", "admin", "super_admin"];
 
 const DRAIN_JS: &str = "(() => { try { return JSON.stringify(window.__artikaSite ? window.__artikaSite.drain().filter(e => e.type === 'notification' || e.type === 'follow') : []); } catch (e) { return '[]'; } })()";
 
@@ -34,7 +44,7 @@ const DRAIN_JS: &str = "(() => { try { return JSON.stringify(window.__artikaSite
 const X_WEB_BEARER: &str = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
 const X_BADGE_URL: &str = "https://x.com/i/api/2/badge_count/badge_count.json?supports_ntab_urt=1";
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Default)]
 pub struct Notice {
     pub id: u64,
     /// The profile's storage key (x-u3-p12 / d-u3-a0).
@@ -47,6 +57,12 @@ pub struct Notice {
     /// Milliseconds since 1970.
     pub at: i64,
     pub read: bool,
+    /// From a team member's ID (the server's team feed), with their name, the ID's name
+    /// and their room.
+    pub team: bool,
+    pub owner_name: String,
+    pub profile_name: String,
+    pub room: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -76,6 +92,12 @@ pub struct Inbox {
     baseline: HashMap<String, u32>,
     /// The count in each loaded page's title, by webview label.
     title_counts: HashMap<String, u32>,
+    /// The signed-in user's own new notifications, waiting to be sent for their managers.
+    outbox: Vec<artika_api::OutgoingNotice>,
+    outbox_user: i64,
+    /// The team feed's cursor (None: not read yet since sign-in), and whose it is.
+    team_since: Option<i64>,
+    team_user: i64,
 }
 
 pub fn now_ms() -> i64 {
@@ -102,9 +124,44 @@ impl Inbox {
             return false;
         }
         self.next += 1;
-        self.items.push_front(Notice { id: self.next, key: key.into(), kind: kind.into(), profile, owner, title, body, at, read: false });
+        self.items.push_front(Notice { id: self.next, key: key.into(), kind: kind.into(), profile, owner, title, body, at, read: false, ..Notice::default() });
         self.items.truncate(CAP);
         true
+    }
+
+    /// The newest notice (just added), for the pop-up.
+    pub fn newest(&self) -> Option<Notice> {
+        self.items.front().cloned()
+    }
+
+    /// A notification of a team member's ID (from the server). `read`: an older one,
+    /// shown in the list but not popped up.
+    pub fn add_team(&mut self, n: &artika_api::TeamNotice, read: bool) -> Option<Notice> {
+        let key = if n.kind == "x" { format!("x-u{}-p{}", n.owner, n.profile) } else { format!("d-u{}-a{}", n.owner, n.profile) };
+        if !self.add(&key, &n.kind, n.profile, n.owner, &n.title, &n.body, n.at) {
+            return None;
+        }
+        let item = self.items.front_mut()?;
+        item.team = true;
+        item.read = read;
+        item.owner_name = if n.owner_name.is_empty() { n.owner_username.clone() } else { n.owner_name.clone() };
+        item.profile_name = n.profile_name.clone();
+        item.room = n.room.clone();
+        Some(item.clone())
+    }
+
+    /// Queues a notification of the signed-in user's own ID for their managers.
+    pub fn queue_outgoing(&mut self, me: i64, n: &Notice) {
+        if n.owner != me || !(n.kind == "x" || n.kind == "discord") {
+            return;
+        }
+        if self.outbox_user != me {
+            self.outbox.clear();
+            self.outbox_user = me;
+        }
+        self.outbox.push(artika_api::OutgoingNotice { kind: n.kind.clone(), profile_id: n.profile, title: n.title.clone(), body: n.body.clone(), at: n.at });
+        let extra = self.outbox.len().saturating_sub(OUTBOX_KEEP);
+        self.outbox.drain(..extra);
     }
 
     pub fn set_count(&mut self, key: &str, count: u32) -> bool {
@@ -200,6 +257,7 @@ fn live_tabs(app: &AppHandle) -> Vec<LiveTab> {
 }
 
 pub fn start(app: AppHandle) {
+    let app_for_team = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut tick: u64 = 0;
         loop {
@@ -217,7 +275,7 @@ pub fn start(app: AppHandle) {
                     if list.is_empty() {
                         return;
                     }
-                    let mut added = false;
+                    let mut popups = Vec::new();
                     {
                         let state = app2.state::<AppState>();
                         let mut inbox = state.inbox.lock().unwrap();
@@ -229,11 +287,19 @@ pub fn start(app: AppHandle) {
                                 }
                                 continue;
                             }
-                            added |= inbox.add(&tab2.key, &tab2.kind, tab2.profile, tab2.owner, &n.title, &n.body, at);
+                            if inbox.add(&tab2.key, &tab2.kind, tab2.profile, tab2.owner, &n.title, &n.body, at) {
+                                if let Some(added) = inbox.newest() {
+                                    inbox.queue_outgoing(me, &added);
+                                    popups.push(added);
+                                }
+                            }
                         }
                     }
-                    if added {
+                    if !popups.is_empty() {
                         emit(&app2);
+                        for n in popups {
+                            let _ = app2.emit("notice-popup", n);
+                        }
                     }
                 });
             }
@@ -270,6 +336,7 @@ pub fn start(app: AppHandle) {
                 for (key, remembered) in jobs {
                     let result = x_unread(&remembered).await;
                     let mut changed = false;
+                    let mut popup = None;
                     {
                         let mut inbox = state.inbox.lock().unwrap();
                         match result {
@@ -277,9 +344,15 @@ pub fn start(app: AppHandle) {
                                 let shown = inbox.counts.get(&key).copied();
                                 if let Some(more) = inbox.background_count(&key, count) {
                                     let title = format!("{more} new on X");
-                                    inbox.add(&key, &remembered.kind, remembered.profile, remembered.owner, &title, "Open the profile to see them.", now_ms());
+                                    if inbox.add(&key, &remembered.kind, remembered.profile, remembered.owner, &title, "Open the profile to see them.", now_ms()) {
+                                        popup = inbox.newest();
+                                        if let Some(n) = &popup {
+                                            inbox.queue_outgoing(me, n);
+                                        }
+                                        changed = true;
+                                    }
                                 }
-                                changed = inbox.counts.get(&key).copied() != shown;
+                                changed |= inbox.counts.get(&key).copied() != shown;
                             }
                             None => {
                                 inbox.stopped.insert(key.clone());
@@ -290,7 +363,83 @@ pub fn start(app: AppHandle) {
                     if changed {
                         emit(&app);
                     }
+                    if let Some(n) = popup {
+                        let _ = app.emit("notice-popup", n);
+                    }
                 }
+            }
+        }
+    });
+    start_team_feed(app_for_team);
+}
+
+/// The team feed (Team Leader notification panel): every 15 s this PC sends the signed-in
+/// user's own new notifications to the server, and, for team leaders, sales heads and
+/// admins, reads their team's new ones into the inbox (popped up as they arrive).
+fn start_team_feed(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(TEAM_EVERY).await;
+            let state = app.state::<AppState>();
+            let Some((me, role)) = state.session.lock().unwrap().current.as_ref().map(|c| (c.user.id, c.user.role.clone())) else { continue };
+            let api = state.api.lock().await.clone();
+
+            // 1. Own notifications, for the managers.
+            let batch: Vec<artika_api::OutgoingNotice> = {
+                let inbox = state.inbox.lock().unwrap();
+                if inbox.outbox_user == me { inbox.outbox.iter().take(50).cloned().collect() } else { Vec::new() }
+            };
+            if !batch.is_empty() {
+                match api.send_notices(&batch).await {
+                    Ok(_) | Err(artika_api::ApiError::Rejected { .. }) => {
+                        let mut inbox = state.inbox.lock().unwrap();
+                        if inbox.outbox_user == me {
+                            let n = batch.len().min(inbox.outbox.len());
+                            inbox.outbox.drain(..n);
+                        }
+                    }
+                    // Offline or an older server: keep them for the next round.
+                    Err(_) => {}
+                }
+            }
+
+            // 2. The team's notifications.
+            if !MANAGER_ROLES.contains(&role.as_str()) {
+                continue;
+            }
+            let since = {
+                let mut inbox = state.inbox.lock().unwrap();
+                if inbox.team_user != me {
+                    inbox.team_user = me;
+                    inbox.team_since = None;
+                }
+                inbox.team_since
+            };
+            let Ok(feed) = api.team_notices(since.unwrap_or(0)).await else { continue };
+            let mut popups = Vec::new();
+            let mut added = false;
+            {
+                let mut inbox = state.inbox.lock().unwrap();
+                if inbox.team_user != me {
+                    continue;
+                }
+                // The first read after sign-in only fills the list: nothing pops up.
+                let first = inbox.team_since.is_none();
+                for n in &feed.items {
+                    if let Some(notice) = inbox.add_team(n, first) {
+                        added = true;
+                        if !first {
+                            popups.push(notice);
+                        }
+                    }
+                }
+                inbox.team_since = Some(feed.last);
+            }
+            if added {
+                emit(&app);
+            }
+            for n in popups {
+                let _ = app.emit("notice-popup", n);
             }
         }
     });
@@ -353,6 +502,25 @@ pub fn inbox_clear(app: AppHandle, state: State<'_, AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_notices_and_the_outbox() {
+        let mut inbox = Inbox::default();
+        let team = artika_api::TeamNotice {
+            id: 7, owner: 9, owner_username: "ST-001SE01".into(), owner_name: "Ali".into(), room: "ST-001".into(),
+            kind: "x".into(), profile: 12, profile_name: "@ali_x".into(), title: "New message".into(), body: "hi".into(), at: 1_000,
+        };
+        let n = inbox.add_team(&team, false).expect("added");
+        assert_eq!((n.key.as_str(), n.team, n.owner_name.as_str(), n.room.as_str(), n.read), ("x-u9-p12", true, "Ali", "ST-001", false));
+        assert!(inbox.add_team(&team, false).is_none(), "a repeat is dropped");
+        // Only the signed-in user's own notifications go out for their managers.
+        inbox.queue_outgoing(3, &n);
+        assert!(inbox.outbox.is_empty());
+        assert!(inbox.add("x-u3-p5", "x", 5, 3, "Followed you", "", 2_000));
+        let own = inbox.newest().unwrap();
+        inbox.queue_outgoing(3, &own);
+        assert_eq!((inbox.outbox.len(), inbox.outbox[0].profile_id, inbox.outbox[0].title.as_str()), (1, 5, "Followed you"));
+    }
 
     #[test]
     fn counts_from_titles() {

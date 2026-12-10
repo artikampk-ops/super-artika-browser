@@ -12,6 +12,7 @@
   import SavedLogins from './SavedLogins.svelte';
   import ThemeSwitch from './ThemeSwitch.svelte';
   import { canManage, displayName, isAdmin, roleLabel } from './roles';
+  import { loadNoticeFilter, passesNoticeFilter, saveNoticeFilter, type NoticeFilter } from './noticeFilter';
 
   let { session, version, online, onSignOut, onBoost }: { session: SessionView; version: string; online: boolean; onSignOut: () => void; onBoost: () => Promise<void> } = $props();
   let boostAsk = $state(false);
@@ -33,7 +34,26 @@
   let address: HTMLInputElement | undefined = $state();
   let typed = $state<string | null>(null);
   let inbox = $state<InboxView>({ items: [], counts: {} });
-  const unreadNotices = $derived(inbox.items.filter(n => !n.read).length);
+  // Which notifications show and pop up (Team Leader panel: own IDs, all rooms, one ID; X
+  // and Discord separately). Kept on this PC.
+  let noticeFilter = $state<NoticeFilter>(loadNoticeFilter());
+  $effect(() => saveNoticeFilter(noticeFilter));
+  const manager = $derived(['sales_head', 'team_lead', 'assistant_team_lead', 'admin', 'super_admin'].includes(session.user.role));
+  const unreadNotices = $derived(inbox.items.filter(n => !n.read && passesNoticeFilter(n, noticeFilter, session.user.id)).length);
+  // The pop-up in the top bar: the newest notification that passes the filter, for 8 s.
+  let popup = $state<Notice | null>(null);
+  let popupMore = $state(0);
+  let popupTimer: ReturnType<typeof setTimeout> | undefined;
+  function showPopup(n: Notice) {
+    if (!passesNoticeFilter(n, noticeFilter, session.user.id)) return;
+    popupMore = popup ? popupMore + 1 : 0;
+    popup = n;
+    clearTimeout(popupTimer);
+    popupTimer = setTimeout(() => {
+      popup = null;
+      popupMore = 0;
+    }, 8000);
+  }
   let content: HTMLElement | undefined = $state();
   let error = $state<string | null>(null);
   let opening = $state<string | null>(null);
@@ -221,12 +241,15 @@
   function profileName(n: Notice) {
     if (n.owner === me.id) return entries.find(e => e.kind === n.kind && e.id === n.profile)?.name ?? 'Profile';
     const o = others[n.owner];
-    const name = n.kind === 'x' ? o?.workspace.profiles.find(x => x.id === n.profile)?.name : o?.workspace.discord_accounts.find(a => a.id === n.profile)?.name;
-    return `${name ?? 'Profile'} · ${o?.name ?? 'team'}`;
+    const name = n.profile_name || (n.kind === 'x' ? o?.workspace.profiles.find(x => x.id === n.profile)?.name : o?.workspace.discord_accounts.find(a => a.id === n.profile)?.name);
+    return `${name ?? 'Profile'} · ${n.owner_name || o?.name || 'team'}`;
   }
 
   function openNotice(n: Notice) {
-    void open(n.kind, n.profile, n.owner === me.id ? undefined : n.owner);
+    void api.inboxRead(n.id);
+    if (n.owner === me.id) return void open(n.kind, n.profile);
+    // A team member's ID: their workspace is fetched first (as from the ID search).
+    void openId({ kind: n.kind, profile: n.profile, name: n.profile_name, owner: n.owner, owner_username: n.owner_name, owner_name: n.owner_name || null, owner_role: 'employee' });
   }
 
   function shortcut(name: string) {
@@ -293,7 +316,7 @@
     };
     watchRatio();
     reportBounds();
-    const unlisten = [events.pages(v => (pages = v)), events.shortcut(shortcut), events.inbox(v => (inbox = v)), events.updateReady(v => (update = v)), events.download(showDownload)];
+    const unlisten = [events.pages(v => (pages = v)), events.shortcut(shortcut), events.inbox(v => (inbox = v)), events.updateReady(v => (update = v)), events.download(showDownload), events.noticePopup(showPopup)];
     void api.updateReady().then(v => (update = v));
     void api.inbox().then(v => (inbox = v));
     // The same shortcuts as inside the pages (inject.js), while the shell has the keyboard.
@@ -431,6 +454,14 @@
           {#each otherIds as o, i (o.kind + o.id)}<option value={String(i)}>{o.name}</option>{/each}
         </select>
       {/if}
+      {#if popup}
+        {@const p = popup}
+        <button class="notice-pop {p.kind}" title="{p.title}{p.body ? ` — ${p.body}` : ''}" onclick={() => { openNotice(p); popup = null; popupMore = 0; }}>
+          <span class="pop-dot"><Icon name={p.kind === 'x' ? 'x' : 'discord'} size={11} /></span>
+          <span class="pop-text"><strong>{profileName(p)}</strong> {p.title}</span>
+          {#if popupMore}<span class="chip">+{popupMore}</span>{/if}
+        </button>
+      {/if}
       {#if downloaded}<span class="chip" class:warn={!downloaded.success} title={downloaded.name}>{downloaded.success ? (downloaded.opened ? `Opened ${downloaded.name}` : `Saved ${downloaded.name} to Downloads`) : `Download failed${downloaded.name ? `: ${downloaded.name}` : ''}`}</span>{/if}
       {#if !online}<span class="chip warn">Offline · retrying</span>{/if}
       {#if error}<span class="chip warn" title={error}>{error}</span>{/if}
@@ -449,7 +480,7 @@
         {:else if view === 'logins' && showLogins}
           <SavedLogins />
         {:else if view === 'inbox'}
-          <Inbox {inbox} {profileName} onOpen={openNotice} />
+          <Inbox {inbox} {profileName} onOpen={openNotice} me={me.id} {manager} bind:filter={noticeFilter} />
         {:else if view === 'person' && person}
           {#key person.id}
             <People {session} liveKeys={openKeys} onOpen={openForPerson} focus={person.id} onBack={backToDashboard} />
@@ -500,6 +531,11 @@
   .chat-btn { margin-left: 4px; }
   .other-id { flex: none; height: 30px; max-width: 150px; border: 1px solid var(--line); border-radius: 999px; background: var(--chrome); color: var(--text); padding: 0 10px; font-size: 12px; font-weight: 600; }
   .count { flex: none; min-width: 20px; height: 18px; padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-size: 11px; font-weight: 700; display: grid; place-items: center; }
+  .notice-pop { display: inline-flex; align-items: center; gap: 8px; max-width: 420px; padding: 5px 10px 5px 6px; border: 1px solid var(--accent-line); border-radius: 99px; background: var(--accent-soft); color: var(--text); font-size: 12px; cursor: pointer; animation: pop-in 0.18s ease-out; }
+  .notice-pop .pop-dot { flex: none; width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; color: #fff; background: #111; }
+  .notice-pop.discord .pop-dot { background: #5865f2; }
+  .notice-pop .pop-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  @keyframes pop-in { from { transform: translateY(-4px); opacity: 0; } to { transform: none; opacity: 1; } }
   .bell { position: relative; }
   .bell.on { color: var(--accent); background: var(--accent-soft); }
   .badge { position: absolute; top: 2px; right: 0; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-size: 10px; font-weight: 700; display: grid; place-items: center; }

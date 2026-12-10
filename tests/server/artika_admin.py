@@ -791,6 +791,19 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS idx_follows_user_time ON follows(user_id, followed_at);
                 CREATE INDEX IF NOT EXISTS idx_follows_repeat ON follows(profile_id, target, followed_at);
+                -- Notifications of agents' X and Discord IDs, sent by their PCs, so team
+                -- leaders see them (Team Leader notification panel). Kept for 7 days.
+                CREATE TABLE IF NOT EXISTS team_notices (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    profile_id INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    at INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_team_notices_owner ON team_notices(owner_id, id);
                 -- Reserve Accounts: the sign-in of an X profile assigned to nobody, encrypted
                 -- for every admin PC (owner 0 in the envelope context).
                 CREATE TABLE IF NOT EXISTS reserve_bundles (
@@ -1115,6 +1128,80 @@ class Store:
                 )
                 recorded += 1
             return {"success": True, "recorded": recorded}
+
+    NOTICES_PER_REQUEST = 50
+    NOTICE_MAX_AGE = 7 * 86400
+    NOTICE_MANAGERS = {"sales_head", "team_lead", "assistant_team_lead", "admin", "super_admin"}
+
+    def record_notices_for_session(self, token: str, device_token: str, items: Any) -> dict[str, Any] | None:
+        """Stores new notifications of the signed-in user's own IDs, sent by their PC, for
+        their managers' notification panel. Each item: kind ("x" or "discord"), profile_id
+        (an X profile assigned to them, or one of their Discord accounts, 0 = the default
+        one), title, body and at (milliseconds). Others' IDs are ignored."""
+        if not isinstance(items, list) or len(items) > self.NOTICES_PER_REQUEST:
+            return {"success": False, "message": f"Send a list of at most {self.NOTICES_PER_REQUEST} notifications"}
+        moment = now()
+        with self.connect() as conn:
+            actor = self._app_actor(conn, token, device_token)
+            if not actor:
+                return None
+            own_x = {row[0] for row in conn.execute("SELECT profile_id FROM profile_assignments WHERE user_id = ?", (actor["id"],))}
+            own_discord = {0} | {row[0] for row in conn.execute("SELECT id FROM discord_accounts WHERE user_id = ?", (actor["id"],))}
+            recorded = 0
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                kind, profile_id = item.get("kind"), item.get("profile_id")
+                title, body, at = item.get("title"), item.get("body", ""), item.get("at")
+                if not isinstance(profile_id, int) or isinstance(profile_id, bool):
+                    continue
+                if not ((kind == "x" and profile_id in own_x) or (kind == "discord" and profile_id in own_discord)):
+                    continue
+                if not isinstance(title, str) or not title.strip() or not isinstance(body, str):
+                    continue
+                at = at // 1000 if isinstance(at, int) and not isinstance(at, bool) else moment
+                at = at if moment - self.NOTICE_MAX_AGE <= at <= moment + 60 else moment
+                conn.execute(
+                    "INSERT INTO team_notices(owner_id, kind, profile_id, title, body, at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (actor["id"], kind, profile_id, title.strip()[:120], body.strip()[:200], min(at, moment), moment),
+                )
+                recorded += 1
+            conn.execute("DELETE FROM team_notices WHERE created_at < ?", (moment - self.NOTICE_MAX_AGE,))
+            return {"success": True, "recorded": recorded}
+
+    def team_notices_for_session(self, token: str, device_token: str, since: int) -> dict[str, Any] | None:
+        """Notifications of the IDs of everyone in the caller's branch but the caller (their
+        own come from their own PC), newer than notice `since`; everyone's for admins. Only
+        for managers. `since` 0 gives the latest 30 (to start from). None if not allowed."""
+        with self.connect() as conn:
+            actor = self._app_actor(conn, token, device_token)
+            if not actor or actor["role"] not in self.NOTICE_MANAGERS:
+                return None
+            if actor["role"] in {"admin", "super_admin"}:
+                scope, params = "n.owner_id != ?", [actor["id"]]
+            else:
+                branch = [i for i in self._branch_ids(conn, actor["id"]) if i != actor["id"]]
+                if not branch:
+                    return {"items": [], "last": max(since, 0)}
+                scope, params = f"n.owner_id IN ({','.join('?' for _ in branch)})", branch
+            sql = f"""SELECT n.id, n.owner_id, n.kind, n.profile_id, n.title, n.body, n.at, u.username, u.employee_name,
+                             CASE WHEN n.kind = 'x' THEN p.name ELSE COALESCE(d.name, 'Discord') END AS profile_name
+                        FROM team_notices n JOIN users u ON u.id = n.owner_id
+                        LEFT JOIN profiles p ON n.kind = 'x' AND p.id = n.profile_id
+                        LEFT JOIN discord_accounts d ON n.kind = 'discord' AND d.id = n.profile_id
+                       WHERE {scope}"""
+            if since > 0:
+                rows = conn.execute(f"{sql} AND n.id > ? ORDER BY n.id LIMIT 200", [*params, since]).fetchall()
+            else:
+                rows = conn.execute(f"{sql} ORDER BY n.id DESC LIMIT 30", params).fetchall()[::-1]
+            # Where the next call starts: past every notice so far, or past this page when full.
+            last = rows[-1]["id"] if since > 0 and len(rows) == 200 else conn.execute("SELECT COALESCE(MAX(id), 0) FROM team_notices").fetchone()[0]
+            items = [{
+                "id": r["id"], "owner": r["owner_id"], "owner_username": r["username"], "owner_name": r["employee_name"] or "",
+                "room": room_code(r["username"]), "kind": r["kind"], "profile": r["profile_id"],
+                "profile_name": r["profile_name"] or "", "title": r["title"], "body": r["body"], "at": r["at"] * 1000,
+            } for r in rows]
+            return {"items": items, "last": max(last, since)}
 
     def follow_counts_for_session(self, token: str, device_token: str, offset_minutes: int) -> dict[str, Any] | None:
         """Follows by the signed-in user's branch (everyone, for admins): in all, in the
@@ -3004,6 +3091,22 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json(HTTPStatus.OK, {"users": users})
             return
+        if path == "/api/app/team-notices":
+            if not self.is_secure_request():
+                self.send_json(HTTPStatus.UPGRADE_REQUIRED, {"error": "HTTPS is required"})
+                return
+            auth = self.headers.get("Authorization", "")
+            scheme, _, token = auth.partition(" ")
+            try:
+                since = max(0, int(parse_qs(parsed.query).get("since", ["0"])[-1]))
+            except ValueError:
+                since = 0
+            notices = self.store.team_notices_for_session(token, self.headers.get("X-ARTIKA-Device", ""), since) if scheme == "Bearer" else None
+            if notices is None:
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Only team leaders and admins see the team's notifications"})
+                return
+            self.send_json(HTTPStatus.OK, notices)
+            return
         if path == "/api/app/follow-counts":
             if not self.is_secure_request():
                 self.send_json(HTTPStatus.UPGRADE_REQUIRED, {"error": "HTTPS is required"})
@@ -3305,6 +3408,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.BAD_REQUEST, result)
             else:
                 self.send_json(HTTPStatus.OK, result)
+            return
+        if path == "/api/app/notices":
+            if not self.is_secure_request():
+                self.send_json(HTTPStatus.UPGRADE_REQUIRED, {"error": "HTTPS is required"})
+                return
+            auth = self.headers.get("Authorization", "")
+            scheme, _, token = auth.partition(" ")
+            result = self.store.record_notices_for_session(token, self.headers.get("X-ARTIKA-Device", ""), payload.get("notices")) if scheme == "Bearer" else None
+            if result is None:
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Sign-in required"})
+            else:
+                self.send_json(HTTPStatus.OK if result.get("success") else HTTPStatus.BAD_REQUEST, result)
             return
         if path == "/api/app/follows":
             if not self.is_secure_request():

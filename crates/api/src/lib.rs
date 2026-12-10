@@ -390,6 +390,46 @@ pub struct DayFollows {
     pub count: i64,
 }
 
+
+/// A notification of one of the signed-in user's own IDs, sent for their managers.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct OutgoingNotice {
+    /// "x" or "discord".
+    pub kind: String,
+    /// The X profile, or the Discord account (0 = the default one).
+    pub profile_id: i64,
+    pub title: String,
+    pub body: String,
+    /// Milliseconds since 1970.
+    pub at: i64,
+}
+
+/// A notification of a team member's ID (Team Leader notification panel).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct TeamNotice {
+    pub id: i64,
+    pub owner: i64,
+    pub owner_username: String,
+    #[serde(default)]
+    pub owner_name: String,
+    #[serde(default)]
+    pub room: String,
+    pub kind: String,
+    pub profile: i64,
+    #[serde(default)]
+    pub profile_name: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct TeamNotices {
+    pub items: Vec<TeamNotice>,
+    /// Where the next call starts (`since`).
+    pub last: i64,
+}
 /// Follows by the signed-in user's branch (everyone, for admins).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct FollowCounts {
@@ -621,6 +661,25 @@ impl Client {
         let body = serde_json::json!({ "follows": follows });
         let r: Recorded = Self::send(self.app_auth(self.http.post(self.url("/api/app/follows")?))?.json(&body)).await?;
         Ok(r.recorded)
+    }
+
+    /// Sends new notifications of the signed-in user's own IDs (at most 50), for their
+    /// managers' notification panel. Returns how many were kept.
+    pub async fn send_notices(&self, notices: &[OutgoingNotice]) -> Result<i64> {
+        #[derive(Deserialize)]
+        struct Recorded {
+            #[serde(default)]
+            recorded: i64,
+        }
+        let body = serde_json::json!({ "notices": notices });
+        let r: Recorded = Self::send(self.app_auth(self.http.post(self.url("/api/app/notices")?))?.json(&body)).await?;
+        Ok(r.recorded)
+    }
+
+    /// The team's notifications newer than `since` (0: the latest few, to start from).
+    /// Team leaders, sales heads and admins only.
+    pub async fn team_notices(&self, since: i64) -> Result<TeamNotices> {
+        Self::send(self.app_auth(self.http.get(self.url(&format!("/api/app/team-notices?since={since}"))?))?).await
     }
 
     /// Follow counts for the signed-in user's branch. `utc_offset_minutes` (east of UTC)
