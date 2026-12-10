@@ -1,3 +1,9 @@
+<script module lang="ts">
+  // Kept across visits: Back from a person or an ID returns to the same tab and search.
+  let lastTab = 'users';
+  let lastSearch = '';
+</script>
+
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, errorText, type DirectoryUser, type FollowCounts, type IndexEntry, type SessionView } from './api';
@@ -25,7 +31,10 @@
   const title = $derived(admin ? 'Command Center' : me.role === 'sales_head' ? 'Sale Head Dashboard' : me.role === 'team_lead' ? 'Team Dashboard' : 'Assistant Dashboard');
 
   type Tab = 'users' | 'hierarchy' | 'following' | 'profiles' | 'reserve' | 'logins';
-  let tab = $state<Tab>('users');
+  // The tab used last, if this person may see it (another user may have signed in since).
+  const allowed = (t: string) => ['users', 'hierarchy', 'following'].includes(t) || (admin && (t === 'profiles' || t === 'reserve')) || (superAdmin && t === 'logins');
+  let tab = $state<Tab>(allowed(lastTab) ? (lastTab as Tab) : 'users');
+  $effect(() => { lastTab = tab; });
   let people = $state<DirectoryUser[]>([]);
   // Following counter: follows made in X through Super ARTIKA by the team (everyone, for admins).
   let follows = $state<FollowCounts | null>(null);
@@ -56,7 +65,8 @@
   let error = $state<string | null>(null);
   let note = $state<string | null>(null);
   let expanded = $state<Record<number, boolean>>({});
-  let search = $state('');
+  let search = $state(lastSearch);
+  $effect(() => { lastSearch = search; });
   let tableQuery = $state('');
 
   type Dialog =

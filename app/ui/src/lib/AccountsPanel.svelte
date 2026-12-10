@@ -1,3 +1,10 @@
+<script module lang="ts">
+  // Kept across visits, so Back from an ID returns to the same filters.
+  let lastQuery = '';
+  let lastRoom = '';
+  let lastKind: '' | 'Active' | 'Reserve' | 'Deleted' = '';
+</script>
+
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, errorText, type AccountRecord, type AccountsView, type AccountSecrets, type DirectoryUser, type IndexEntry } from './api';
@@ -16,9 +23,10 @@
   let users = $state<DirectoryUser[]>([]);
   let error = $state<string | null>(null);
   let note = $state<string | null>(null);
-  let query = $state('');
-  let room = $state('');
-  let kind = $state<'' | 'Active' | 'Reserve' | 'Deleted'>('');
+  let query = $state(lastQuery);
+  let room = $state(lastRoom);
+  let kind = $state<'' | 'Active' | 'Reserve' | 'Deleted'>(lastKind);
+  $effect(() => { lastQuery = query; lastRoom = room; lastKind = kind; });
 
   type Dialog =
     | { kind: 'edit'; account: AccountRecord }
