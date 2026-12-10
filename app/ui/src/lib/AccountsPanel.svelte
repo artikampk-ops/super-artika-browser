@@ -5,6 +5,7 @@
   import Modal from './Modal.svelte';
   import MoveDialog from './MoveDialog.svelte';
   import TextDialog from './TextDialog.svelte';
+  import ConfirmDialog from './ConfirmDialog.svelte';
 
   // Reserve Accounts (Command Center): every X account in one place: who holds it (room, agent), its X username,
   // 2FA, status, active or reserve. Super admins keep the login details here (encrypted
@@ -24,7 +25,8 @@
     | { kind: 'show'; account: AccountRecord; secrets: AccountSecrets }
     | { kind: 'history'; account: AccountRecord; events: { at: number; actor: string; action: string; details: string }[] }
     | { kind: 'move'; account: AccountRecord }
-    | { kind: 'create' };
+    | { kind: 'create' }
+    | { kind: 'delete'; account: AccountRecord };
   let dialog = $state<Dialog | null>(null);
 
   // Edit form
@@ -179,6 +181,7 @@
                 {#if a.type === 'Reserve'}<button class="act" title="Open it in a browser on this PC, to sign in before moving it" onclick={() => open(a)}>Open browser</button>{:else if a.type === 'Active'}<button class="act" title="Open it signed in, as {a.agents[0].username}" onclick={() => open(a)}>Open</button>{/if}
                 {#if a.type !== 'Deleted'}<button class="act" onclick={() => (dialog = { kind: 'move', account: a })}>Move</button>{/if}
                 <button class="act" onclick={() => history(a)}>History</button>
+                {#if canEdit && a.type !== 'Deleted'}<button class="act danger" onclick={() => (dialog = { kind: 'delete', account: a })}>Delete</button>{/if}
               </div></td>
             </tr>
           {:else}
@@ -242,6 +245,12 @@
   {@const a = dialog.account}
   <MoveDialog profile={{ id: a.profile_id, name: a.name, user_ids: a.agents.map(g => g.user_id) }} {users} onClose={() => (dialog = null)} onDone={done} />
 {:else if dialog?.kind === 'create'}  <TextDialog title="New reserve ID" label="ID name" submitLabel="Create" hint="It starts in Reserve Accounts. Save its login with Login, then move it to an agent."    onClose={() => (dialog = null)}    onSubmit={async name => { await api.adminAction({ action: 'profile', name, user_ids: [] }); done(`“${name}” was added to Reserve Accounts.`); }} />
+{:else if dialog?.kind === 'delete'}
+  {@const a = dialog.account}
+  <ConfirmDialog title="Delete “{a.name}”?" confirmLabel="Delete ID"
+    text="{a.agents.length ? `${a.agents.map(g => g.employee_name || g.username).join(', ')} lose${a.agents.length === 1 ? 's' : ''} this ID, and its` : 'Its'} sign-ins saved on the server are deleted. The account on X is not touched. Its record and history stay under “Deleted IDs”."
+    onClose={() => (dialog = null)}
+    onConfirm={async () => { await api.adminAction({ action: 'delete-profile', id: a.profile_id }); done(`“${a.name}” was deleted.`); }} />
 {/if}
 
 <style>
@@ -263,6 +272,7 @@
   .acts { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
   .act { border: 1px solid var(--line-2); background: var(--card); border-radius: 7px; padding: 3px 8px; font-size: 12px; cursor: pointer; color: inherit; }
   .act:hover { background: var(--hover); }
+  .act.danger { color: var(--danger); }
   .chip { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--hover); white-space: nowrap; }
   .chip.ok { color: var(--ok); }
   .chip.warn { color: var(--danger); }
