@@ -224,7 +224,6 @@
       {#if admin || canManage(me.role)}
         <div class="stats follow-panel" aria-label="Following counter">
           <div class="stat follow"><span>Following Today</span><strong>{follows ? follows.today : '–'}</strong></div>
-          <div class="stat follow"><span>Total Following</span><strong>{follows ? follows.total : '–'}</strong></div>
           <p class="muted follow-note">{followsError ?? 'Today resets at 11:00 AM; earlier days stay in the Following Calendar.'}</p>
         </div>
         <nav class="tabs">

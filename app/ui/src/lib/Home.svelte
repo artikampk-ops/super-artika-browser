@@ -41,7 +41,6 @@
     {#if follows}
       <div class="follows" aria-label="Your following counter">
         <div class="follow"><span>Following Today</span><strong>{mine.today}</strong></div>
-        <div class="follow"><span>Total Following</span><strong>{mine.total}</strong></div>
       </div>
     {/if}
   </header>
