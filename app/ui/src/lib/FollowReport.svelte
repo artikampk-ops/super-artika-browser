@@ -11,8 +11,12 @@
 
   const pad = (n: number) => String(n).padStart(2, '0');
   const iso = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  /** The work day running now: before 11:00 it is still yesterday's shift. */
-  const currentDay = () => iso(new Date(Date.now() - 11 * 3600_000));
+  /** The work day running now, in Pakistan time (UTC+5) as on the server: before 11:00 it is
+   *  still yesterday's shift. A PC with a wrong time zone does not change it. */
+  const currentDay = () => {
+    const d = new Date(Date.now() + (5 - 11) * 3600_000);
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+  };
   const shiftDay = (day: string, by: number) => {
     const [y, m, d] = day.split('-').map(Number);
     return iso(new Date(y, m - 1, d + by));
