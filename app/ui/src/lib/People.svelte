@@ -367,7 +367,6 @@
       {#if personFollows}
         <div class="follow-cards" aria-label="Following counter for {displayName(p)}">
           <div class="follow-card"><span>Following Today</span><strong>{personFollows.today}</strong></div>
-          <div class="follow-card"><span>Total Following</span><strong>{personFollows.total}</strong></div>
           {#if personFollows.team}
             <div class="follow-card team"><span>Team Today</span><strong>{personFollows.team.today}</strong></div>
             <div class="follow-card team"><span>Team Total</span><strong>{personFollows.team.total}</strong></div>

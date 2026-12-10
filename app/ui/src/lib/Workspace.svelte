@@ -112,6 +112,12 @@
    *  workspace is fetched first, so it can be opened and named in the sidebar). */
   async function openId(e: IndexEntry) {
     if (e.owner === me.id) return open(e.kind, e.profile);
+    // A reserve ID (assigned to nobody), opened by an admin to sign in before moving it.
+    if (e.owner === 0) {
+      const profiles = (others[0]?.workspace.profiles ?? []).filter(p => p.id !== e.profile);
+      others[0] = { name: 'Reserve', workspace: { user_id: 0, actor_role: me.role, username: 'reserve', employee_name: 'Reserve', maintenance: false, profiles: [...profiles, { id: e.profile, name: e.name }], discord_accounts: [] } };
+      return open(e.kind, e.profile, 0);
+    }
     const workspace = others[e.owner]?.workspace ?? (await api.userWorkspace(e.owner));
     others[e.owner] = { name: e.owner_name || e.owner_username, workspace };
     return open(e.kind, e.profile, e.owner);
@@ -148,7 +154,7 @@
       const o = others[t.owner];
       const known = indexNames.get(t.key);
       const name = t.kind === 'x' ? o?.workspace.profiles.find(x => x.id === t.profile)?.name : (o?.workspace.discord_accounts.find(a => a.id === t.profile)?.name ?? (t.profile === 0 ? 'Discord' : undefined));
-      return { ...t, name: name ?? known?.name ?? 'Profile', ownerName: o?.name ?? known?.ownerName ?? `User ${t.owner}` };
+      return { ...t, name: name ?? known?.name ?? 'Profile', ownerName: o?.name ?? known?.ownerName ?? (t.owner === 0 ? 'Reserve' : `User ${t.owner}`) };
     }),
   );
   // Look names up again when a team page shows up that is not named yet.
