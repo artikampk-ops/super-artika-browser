@@ -106,6 +106,12 @@
   }
 
   function open(a: AccountRecord) {
+    // A reserve ID opens in the reserve's own browser profile on this PC: sign in there,
+    // then Move takes that sign-in along.
+    if (a.type === 'Reserve') {
+      void onOpenId({ kind: 'x', profile: a.profile_id, name: a.name, owner: 0, owner_username: 'reserve', owner_name: 'Reserve', owner_role: 'admin' });
+      return;
+    }
     const g = a.agents[0];
     const owner = users.find(u => u.id === g.user_id);
     void onOpenId({ kind: 'x', profile: a.profile_id, name: a.name, owner: g.user_id, owner_username: g.username, owner_name: g.employee_name || null, owner_role: owner?.role ?? 'employee' });
@@ -170,7 +176,7 @@
               <td><div class="acts">
                 {#if canEdit && a.type !== 'Deleted'}<button class="act" onclick={() => openEdit(a)}>Login</button>{/if}
                 {#if canEdit && (a.has_x_password || a.has_discord_password || a.has_2fa)}<button class="act" onclick={() => show(a)}>Show</button>{/if}
-                {#if a.type === 'Active'}<button class="act" title="Open it signed in, as {a.agents[0].username}" onclick={() => open(a)}>Open</button>{/if}
+                {#if a.type === 'Reserve'}<button class="act" title="Open it in a browser on this PC, to sign in before moving it" onclick={() => open(a)}>Open browser</button>{:else if a.type === 'Active'}<button class="act" title="Open it signed in, as {a.agents[0].username}" onclick={() => open(a)}>Open</button>{/if}
                 {#if a.type !== 'Deleted'}<button class="act" onclick={() => (dialog = { kind: 'move', account: a })}>Move</button>{/if}
                 <button class="act" onclick={() => history(a)}>History</button>
               </div></td>

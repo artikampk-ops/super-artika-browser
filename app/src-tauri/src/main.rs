@@ -713,6 +713,12 @@ fn check_profile(state: &State<'_, AppState>, kind: &str, id: i64, owner: Option
         let s = state.session.lock().unwrap();
         let view = s.current.as_ref().ok_or("Not signed in")?;
         let owner = owner.unwrap_or(view.user.id);
+        // Reserve Accounts: an admin opens a reserve X ID on this PC (to sign in before
+        // moving it); its sign-in is kept in the reserve's own profile store.
+        if owner == transfer::RESERVE_OWNER {
+            let admin = matches!(view.user.role.as_str(), "admin" | "super_admin");
+            return if admin && kind == "x" { Ok(owner) } else { Err("Only an admin can open a reserve ID".into()) };
+        }
         let workspace = if owner == view.user.id { Some(&view.workspace) } else { s.viewed.get(&owner) };
         let allowed = workspace.is_some_and(|w| match kind {
             "x" => w.profiles.iter().any(|p| p.id == id),
