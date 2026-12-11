@@ -222,6 +222,12 @@ export interface Notice {
   /** Milliseconds since 1970. */
   at: number;
   read: boolean;
+  /** From a team member's ID (team leaders, sales heads, admins), with their name, the
+   *  ID's name and their room. */
+  team: boolean;
+  owner_name: string;
+  profile_name: string;
+  room: string;
 }
 
 export interface InboxView {
@@ -320,6 +326,7 @@ export const events = {
   transferProgress: (fn: (v: TransferProgress) => void): Promise<UnlistenFn> => listen<TransferProgress>('transfer-progress', e => fn(e.payload)),
   download: (fn: (v: DownloadView) => void): Promise<UnlistenFn> => listen<DownloadView>('download', e => fn(e.payload)),
   inbox: (fn: (v: InboxView) => void): Promise<UnlistenFn> => listen<InboxView>('inbox', e => fn(e.payload)),
+  noticePopup: (fn: (n: Notice) => void): Promise<UnlistenFn> => listen<Notice>('notice-popup', e => fn(e.payload)),
   /** A shortcut pressed inside a page: home, address, profile-1..9. */
   shortcut: (fn: (name: string) => void): Promise<UnlistenFn> => listen<string>('shortcut', e => fn(e.payload)),
 };
