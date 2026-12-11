@@ -12,7 +12,7 @@
   import SavedLogins from './SavedLogins.svelte';
   import ThemeSwitch from './ThemeSwitch.svelte';
   import { canManage, displayName, isAdmin, roleLabel } from './roles';
-  import { loadNoticeFilter, passesNoticeFilter, saveNoticeFilter, type NoticeFilter } from './noticeFilter';
+  import { loadNoticeFilter, NOTICE_TYPE_LABEL, noticeType, passesNoticeFilter, saveNoticeFilter, type NoticeFilter } from './noticeFilter';
 
   let { session, version, online, onSignOut, onBoost }: { session: SessionView; version: string; online: boolean; onSignOut: () => void; onBoost: () => Promise<void> } = $props();
   let boostAsk = $state(false);
@@ -40,19 +40,18 @@
   $effect(() => saveNoticeFilter(noticeFilter));
   const manager = $derived(['sales_head', 'team_lead', 'assistant_team_lead', 'admin', 'super_admin'].includes(session.user.role));
   const unreadNotices = $derived(inbox.items.filter(n => !n.read && passesNoticeFilter(n, noticeFilter, session.user.id)).length);
-  // The pop-up in the top bar: the newest notification that passes the filter, for 8 s.
-  let popup = $state<Notice | null>(null);
-  let popupMore = $state(0);
-  let popupTimer: ReturnType<typeof setTimeout> | undefined;
+  // The pop-ups in the top bar, one for X and one for Discord: the newest notification of
+  // each that passes the filter, with its type (message, follow, ...), for 10 s.
+  type Pop = { n: Notice; more: number };
+  let popups = $state<{ x: Pop | null; discord: Pop | null }>({ x: null, discord: null });
+  const popupTimers: Record<string, ReturnType<typeof setTimeout> | undefined> = {};
   function showPopup(n: Notice) {
     if (!passesNoticeFilter(n, noticeFilter, session.user.id)) return;
-    popupMore = popup ? popupMore + 1 : 0;
-    popup = n;
-    clearTimeout(popupTimer);
-    popupTimer = setTimeout(() => {
-      popup = null;
-      popupMore = 0;
-    }, 8000);
+    const kind = n.kind === 'x' ? 'x' : 'discord';
+    const before = popups[kind];
+    popups[kind] = { n, more: before ? before.more + 1 : 0 };
+    clearTimeout(popupTimers[kind]);
+    popupTimers[kind] = setTimeout(() => (popups[kind] = null), 10000);
   }
   let content: HTMLElement | undefined = $state();
   let error = $state<string | null>(null);
@@ -454,14 +453,18 @@
           {#each otherIds as o, i (o.kind + o.id)}<option value={String(i)}>{o.name}</option>{/each}
         </select>
       {/if}
-      {#if popup}
-        {@const p = popup}
-        <button class="notice-pop {p.kind}" title="{p.title}{p.body ? ` — ${p.body}` : ''}" onclick={() => { openNotice(p); popup = null; popupMore = 0; }}>
-          <span class="pop-dot"><Icon name={p.kind === 'x' ? 'x' : 'discord'} size={11} /></span>
-          <span class="pop-text"><strong>{profileName(p)}</strong> {p.title}</span>
-          {#if popupMore}<span class="chip">+{popupMore}</span>{/if}
-        </button>
-      {/if}
+      {#each (['x', 'discord'] as const) as kind (kind)}
+        {#if popups[kind]}
+          {@const pop = popups[kind]!}
+          {@const p = pop.n}
+          <button class="notice-pop {kind} {noticeType(p)}" title="{p.title}{p.body ? ` — ${p.body}` : ''}" onclick={() => { openNotice(p); popups[kind] = null; }}>
+            <span class="pop-dot"><Icon name={kind === 'x' ? 'x' : 'discord'} size={11} /></span>
+            <span class="pop-type">{NOTICE_TYPE_LABEL[noticeType(p)]}</span>
+            <span class="pop-text"><strong>{profileName(p)}</strong> {p.title}{p.body ? ` — ${p.body}` : ''}</span>
+            {#if pop.more}<span class="chip">+{pop.more}</span>{/if}
+          </button>
+        {/if}
+      {/each}
       {#if downloaded}<span class="chip" class:warn={!downloaded.success} title={downloaded.name}>{downloaded.success ? (downloaded.opened ? `Opened ${downloaded.name}` : `Saved ${downloaded.name} to Downloads`) : `Download failed${downloaded.name ? `: ${downloaded.name}` : ''}`}</span>{/if}
       {#if !online}<span class="chip warn">Offline · retrying</span>{/if}
       {#if error}<span class="chip warn" title={error}>{error}</span>{/if}
@@ -535,6 +538,11 @@
   .notice-pop .pop-dot { flex: none; width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; color: #fff; background: #111; }
   .notice-pop.discord .pop-dot { background: #5865f2; }
   .notice-pop .pop-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .notice-pop .pop-type { flex: none; font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 99px; background: var(--card); color: var(--accent); }
+  .notice-pop.message .pop-type { color: #137333; }
+  .notice-pop.follow .pop-type { color: #1a56c4; }
+  .notice-pop.x { border-color: #555; }
+  .notice-pop.discord { border-color: #5865f2; background: rgba(88, 101, 242, 0.12); }
   @keyframes pop-in { from { transform: translateY(-4px); opacity: 0; } to { transform: none; opacity: 1; } }
   .bell { position: relative; }
   .bell.on { color: var(--accent); background: var(--accent-soft); }

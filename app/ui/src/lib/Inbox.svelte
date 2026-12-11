@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { api, pageKey, type IndexEntry, type InboxView, type Notice } from './api';
   import Icon from './Icon.svelte';
-  import { passesNoticeFilter, type NoticeFilter } from './noticeFilter';
+  import { NOTICE_TYPE_LABEL, noticeType, passesNoticeFilter, type NoticeFilter } from './noticeFilter';
 
   // Notifications from all profiles (1.3.14's bell), shown as a screen of its own, since
   // pages are drawn above the shell. Team leaders, sales heads and admins also get their
@@ -79,6 +79,11 @@
       <button class:on={filter.x} title="X notifications" onclick={() => (filter = { ...filter, x: !filter.x })}><Icon name="x" size={13} /> X</button>
       <button class:on={filter.discord} title="Discord notifications" onclick={() => (filter = { ...filter, discord: !filter.discord })}><Icon name="discord" size={13} /> Discord</button>
     </div>
+    <div class="seg" role="group" aria-label="Types">
+      <button class:on={filter.message} onclick={() => (filter = { ...filter, message: !filter.message })}>Messages</button>
+      <button class:on={filter.follow} onclick={() => (filter = { ...filter, follow: !filter.follow })}>Follows</button>
+      <button class:on={filter.other} onclick={() => (filter = { ...filter, other: !filter.other })}>Other</button>
+    </div>
   </div>
 
   {#if shown.length === 0}
@@ -96,7 +101,7 @@
           <button class="main" onclick={() => open(n)}>
             <span class="dot {n.kind}"><Icon name={n.kind === 'x' ? 'x' : 'discord'} size={12} /></span>
             <span class="text">
-              <span class="top"><strong>{profileName(n)}</strong>{#if n.team}<span class="chip">{n.room || 'Team'}</span>{/if}<span class="muted">{ago(n.at)}</span></span>
+              <span class="top"><span class="type {noticeType(n)}">{NOTICE_TYPE_LABEL[noticeType(n)]}</span><strong>{profileName(n)}</strong>{#if n.team}<span class="chip">{n.room || 'Team'}</span>{/if}<span class="muted">{ago(n.at)}</span></span>
               <span class="title">{n.title}</span>
               {#if n.body}<span class="muted body">{n.body}</span>{/if}
             </span>
@@ -131,5 +136,8 @@
   .text { display: grid; gap: 2px; min-width: 0; }
   .top { display: flex; gap: 10px; align-items: baseline; font-size: 12px; }
   .title { font-weight: 600; }
+  .type { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); }
+  .type.message { background: #e6f4ea; color: #137333; }
+  .type.follow { background: #e8f0fe; color: #1a56c4; }
   .body { font-size: 13px; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; }
 </style>
