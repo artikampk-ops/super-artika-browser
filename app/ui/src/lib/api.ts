@@ -316,7 +316,7 @@ export const api = {
   followReport: (date: string) => invoke<FollowReport>('follow_report', { date, utcOffsetMinutes: -new Date().getTimezoneOffset() }),
   saveExport: (name: string, text: string) => invoke<string>('save_export', { name, text }),
   desktopNotify: (title: string, body: string) => invoke<void>('desktop_notify', { title, body }),
-  restoreTabs: () => invoke<number>('restore_tabs'),
+  restoreTabs: () => invoke<number>('restore_closed_tabs'),
   imageSearchUpload: (name: string, mime: string, data: string) => invoke<void>('image_search_upload', { name, mime, data }),
   userWorkspace: (userId: number) => invoke<Workspace>('user_workspace', { userId }),
   /** Every X profile and Discord account the signed-in user can reach (own, branch, or all for admins). */

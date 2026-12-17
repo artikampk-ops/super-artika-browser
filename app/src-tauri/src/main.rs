@@ -543,7 +543,7 @@ fn image_search_upload(app: AppHandle, name: String, mime: String, data: String)
 /// Restore Tabs: brings back every recently closed tab (up to 25), each at the address it
 /// last showed and still signed in. Returns how many came back.
 #[tauri::command]
-fn restore_tabs(app: AppHandle) -> Result<usize, String> {
+fn restore_closed_tabs(app: AppHandle) -> Result<usize, String> {
     let mut restored = 0;
     loop {
         let (id, changes) = app.state::<AppState>().pages.lock().unwrap().tabs.reopen_closed();
@@ -1133,7 +1133,7 @@ fn main() {
             cycle_tab,
             navigate,
             page_action,
-            restore_tabs,
+            restore_closed_tabs,
             save_export,
             image_search_upload,
             zoom_page,

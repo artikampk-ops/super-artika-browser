@@ -66,6 +66,8 @@ pub fn import_on_start(app: &AppHandle, vault: &Vault) -> Option<String> {
                     label: None,
                     last_used: i as u64,
                     opener: None,
+                    trail: Vec::new(),
+                    pos: 0,
                 })
                 .collect();
             if !tabs.is_empty() {
