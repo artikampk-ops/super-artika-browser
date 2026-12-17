@@ -429,6 +429,8 @@ fn page_shortcut(app: &AppHandle, name: &str) {
         }
         "zoom-in" | "zoom-out" | "zoom-reset" => drop(change_zoom(app, &name[5..])),
         "reopen-tab" => drop(reopen_closed_tab(app)),
+        // X's own back arrow, when the page has no history of its own (see inject.js).
+        "page-back" => drop(page_action(app.clone(), app.state::<AppState>(), "back".into())),
         _ => {}
     }
 }
@@ -805,18 +807,31 @@ fn navigate(app: AppHandle, state: State<'_, AppState>, address: String) -> Resu
 /// back / forward / reload for the shown tab.
 #[tauri::command]
 fn page_action(app: AppHandle, state: State<'_, AppState>, action: String) -> Result<(), String> {
-    let label = state.pages.lock().unwrap().tabs.active().and_then(|t| t.label.clone()).ok_or("No page is open")?;
+    let (label, back, forward) = {
+        let p = state.pages.lock().unwrap();
+        let tab = p.tabs.active().ok_or("No page is open")?;
+        (tab.label.clone().ok_or("No page is open")?, tab.back_url().map(str::to_string), tab.forward_url().map(str::to_string))
+    };
     let js = match action.as_str() {
-        "back" => "history.back()",
-        "forward" => "history.forward()",
-        "reload" => "location.reload()",
+        "back" => step_js("Back", back.as_deref()),
+        "forward" => step_js("Forward", forward.as_deref()),
+        "reload" => "location.reload()".into(),
         // X's Chat, inside the page (no reload): X's own link when it is on screen, else
         // the same in-page navigation X's router does.
-        "chat" => X_CHAT_JS,
+        "chat" => X_CHAT_JS.into(),
         _ => return Err("Unknown action".into()),
     };
-    pages::eval(&app, &label, js);
+    pages::eval(&app, &label, &js);
     Ok(())
+}
+
+/// Back or Forward in a page: the page's own history when it has a step that way, else the
+/// tab's own trail (after the page reloaded or was suspended its history is empty). Never
+/// to X's Home page unless that is where the tab really was.
+fn step_js(way: &str, trail_url: Option<&str>) -> String {
+    let (can, step) = if way == "Back" { ("canGoBack", "history.back()") } else { ("canGoForward", "history.forward()") };
+    let target = serde_json::to_string(&trail_url).unwrap_or_else(|_| "null".into());
+    format!("(() => {{ const t = {target}; if (window.navigation && navigation.{can} === false) {{ if (t && t !== location.href) location.href = t; }} else {step}; }})()")
 }
 
 /// Every 15 s: renew the session and pick up profile changes; sign out on lock,

@@ -291,10 +291,22 @@
     return open(kind, id, person.id);
   }
 
+  // Where the bell was opened from (a page, or another screen), for the inbox's Back.
+  let beforeInbox = $state<{ tab: number | null; view: View } | null>(null);
+
   async function show(next: View) {
+    if (next === 'inbox' && view !== 'inbox') beforeInbox = { tab: pages.active, view };
     view = next;
     error = null;
     if (pages.active) await api.showHome();
+  }
+
+  /** The inbox's Back: to the page or screen the bell was opened from. */
+  async function leaveInbox() {
+    const back = beforeInbox ?? { tab: null, view: 'home' as View };
+    beforeInbox = null;
+    view = back.view;
+    if (back.tab !== null && pages.tabs.some(t => t.id === back.tab)) await run(() => api.showTab(back.tab!));
   }
 
   onMount(() => {
@@ -483,7 +495,7 @@
         {:else if view === 'logins' && showLogins}
           <SavedLogins />
         {:else if view === 'inbox'}
-          <Inbox {inbox} {profileName} onOpen={openNotice} me={me.id} {manager} bind:filter={noticeFilter} />
+          <Inbox {inbox} {profileName} onOpen={openNotice} onBack={leaveInbox} me={me.id} {manager} bind:filter={noticeFilter} />
         {:else if view === 'person' && person}
           {#key person.id}
             <People {session} liveKeys={openKeys} onOpen={openForPerson} focus={person.id} onBack={backToDashboard} />

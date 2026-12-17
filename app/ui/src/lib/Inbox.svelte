@@ -8,10 +8,11 @@
   // pages are drawn above the shell. Team leaders, sales heads and admins also get their
   // team's IDs here and choose what they see and what pops up: their own IDs only, all
   // rooms, or one ID; X and Discord separately.
-  let { inbox, profileName, onOpen, me, manager, filter = $bindable() }: {
+  let { inbox, profileName, onOpen, onBack, me, manager, filter = $bindable() }: {
     inbox: InboxView;
     profileName: (n: Notice) => string;
     onOpen: (n: Notice) => void;
+    onBack: () => void;
     me: number;
     manager: boolean;
     filter: NoticeFilter;
@@ -49,6 +50,7 @@
 
 <section class="inbox">
   <header>
+    <button class="btn small" onclick={onBack} title="Back to where you were"><Icon name="back" size={15} /> Back</button>
     <div>
       <h2>Notifications</h2>
       <p class="muted">{unread ? `${unread} unread` : 'All caught up'} · {manager ? ({ mine: 'my IDs only', all: 'all rooms', id: 'one ID' })[filter.mode] : 'from every profile'}</p>
