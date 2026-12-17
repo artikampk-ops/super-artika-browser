@@ -382,6 +382,19 @@ pub struct MemberFollows {
     pub total: i64,
     pub today: i64,
 }
+/// One person's follows from one X ID (the ID-wise following counter).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct IdFollows {
+    pub user_id: i64,
+    pub profile_id: Option<i64>,
+    pub name: String,
+    pub total: i64,
+    pub today: i64,
+    /// Seconds since 1970.
+    #[serde(default)]
+    pub last_at: Option<i64>,
+}
+
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct DayFollows {
@@ -422,6 +435,11 @@ pub struct TeamNotice {
     #[serde(default)]
     pub body: String,
     pub at: i64,
+    /// The agent's team leader (for room / team leader filters).
+    #[serde(default)]
+    pub team_lead_id: Option<i64>,
+    #[serde(default)]
+    pub team_lead: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -438,6 +456,9 @@ pub struct FollowCounts {
     pub members: Vec<MemberFollows>,
     /// The last 14 days that had follows, oldest first.
     pub days: Vec<DayFollows>,
+    /// Per person and X ID: total, today and the last follow's time.
+    #[serde(default)]
+    pub profiles: Vec<IdFollows>,
 }
 
 /// Follows made from one X profile (ID) in a report.
@@ -446,6 +467,9 @@ pub struct ProfileFollows {
     pub profile_id: Option<i64>,
     pub name: String,
     pub count: i64,
+    /// The last follow's time in that report, seconds since 1970.
+    #[serde(default)]
+    pub last_at: Option<i64>,
 }
 
 /// One person in a day's following report.

@@ -1196,10 +1196,25 @@ class Store:
                 rows = conn.execute(f"{sql} ORDER BY n.id DESC LIMIT 30", params).fetchall()[::-1]
             # Where the next call starts: past every notice so far, or past this page when full.
             last = rows[-1]["id"] if since > 0 and len(rows) == 200 else conn.execute("SELECT COALESCE(MAX(id), 0) FROM team_notices").fetchone()[0]
+            # Each agent's team leader (the first team_lead above them), for room / team
+            # leader filters in the Sale Head's and admins' panel.
+            people = {row[0]: (row[1], row[2], row[3] or row[4]) for row in conn.execute("SELECT id, parent_id, role, employee_name, username FROM users")}
+
+            def lead_of(user_id: int) -> tuple[int | None, str]:
+                seen, current = set(), user_id
+                while current is not None and current not in seen:
+                    seen.add(current)
+                    parent, role, name = people.get(current, (None, None, ""))
+                    if role == "team_lead":
+                        return current, name
+                    current = parent
+                return None, ""
+
             items = [{
                 "id": r["id"], "owner": r["owner_id"], "owner_username": r["username"], "owner_name": r["employee_name"] or "",
                 "room": room_code(r["username"]), "kind": r["kind"], "profile": r["profile_id"],
                 "profile_name": r["profile_name"] or "", "title": r["title"], "body": r["body"], "at": r["at"] * 1000,
+                "team_lead_id": lead_of(r["owner_id"])[0], "team_lead": lead_of(r["owner_id"])[1],
             } for r in rows]
             return {"items": items, "last": max(last, since)}
 
@@ -1237,11 +1252,22 @@ class Store:
                     [shift - WORK_DAY_START, *params, since],
                 )
             ]
+            # Per person and X ID (the agent panel's ID-wise counter, the team's per-ID view).
+            profiles = [
+                {"user_id": row[0], "profile_id": row[1], "name": row[2], "total": row[3], "today": row[4] or 0, "last_at": row[5]}
+                for row in conn.execute(
+                    f"""SELECT f.user_id, f.profile_id, COALESCE(p.name, 'Removed ID'), COUNT(*), SUM(f.followed_at >= ?), MAX(f.followed_at)
+                          FROM follows f LEFT JOIN profiles p ON p.id = f.profile_id
+                          {scope.replace('user_id', 'f.user_id')} GROUP BY f.user_id, f.profile_id ORDER BY COUNT(*) DESC""",
+                    [today_start, *params],
+                )
+            ]
             return {
                 "total": sum(m["total"] for m in members),
                 "today": sum(m["today"] for m in members),
                 "members": members,
                 "days": days,
+                "profiles": profiles,
             }
 
     def follow_report_for_session(self, token: str, device_token: str, day: str, offset_minutes: int) -> dict[str, Any] | None:
@@ -1286,13 +1312,13 @@ class Store:
             per_profile: dict[int, list[dict[str, Any]]] = {}
             if users:
                 for row in conn.execute(
-                    f"""SELECT f.user_id, f.profile_id, COALESCE(p.name, 'Removed ID'), COUNT(*) FROM follows f
+                    f"""SELECT f.user_id, f.profile_id, COALESCE(p.name, 'Removed ID'), COUNT(*), MAX(f.followed_at) FROM follows f
                           LEFT JOIN profiles p ON p.id = f.profile_id
                          WHERE f.user_id IN ({marks}) AND f.followed_at >= ? AND f.followed_at < ?
                          GROUP BY f.user_id, f.profile_id ORDER BY COUNT(*) DESC""",
                     [*visible, start, end],
                 ):
-                    per_profile.setdefault(row[0], []).append({"profile_id": row[1], "name": row[2], "count": row[3]})
+                    per_profile.setdefault(row[0], []).append({"profile_id": row[1], "name": row[2], "count": row[3], "last_at": row[4]})
             members = []
             for uid, user in users.items():
                 profiles = per_profile.get(uid, [])

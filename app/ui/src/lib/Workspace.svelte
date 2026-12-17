@@ -39,7 +39,11 @@
   let noticeFilter = $state<NoticeFilter>(loadNoticeFilter());
   $effect(() => saveNoticeFilter(noticeFilter));
   const manager = $derived(['sales_head', 'team_lead', 'assistant_team_lead', 'admin', 'super_admin'].includes(session.user.role));
-  const unreadNotices = $derived(inbox.items.filter(n => !n.read && passesNoticeFilter(n, noticeFilter, session.user.id)).length);
+  // Two separate rings: X and Discord, each with its unread count and its own panel.
+  const unreadShown = $derived(inbox.items.filter(n => !n.read && passesNoticeFilter(n, noticeFilter, session.user.id)));
+  const unreadX = $derived(unreadShown.filter(n => n.kind === 'x').length);
+  const unreadDiscord = $derived(unreadShown.filter(n => n.kind !== 'x').length);
+  let inboxPlatform = $state<'x' | 'discord'>('x');
   // The pop-ups in the top bar, one for X and one for Discord: the newest notification of
   // each that passes the filter, with its type (message, follow, ...), for 10 s.
   type Pop = { n: Notice; more: number };
@@ -52,6 +56,9 @@
     popups[kind] = { n, more: before ? before.more + 1 : 0 };
     clearTimeout(popupTimers[kind]);
     popupTimers[kind] = setTimeout(() => (popups[kind] = null), 10000);
+    // Also a Windows notification when the window is closed to the tray or in the background.
+    const site = kind === 'x' ? 'X' : 'Discord';
+    void api.desktopNotify(`${site} · ${NOTICE_TYPE_LABEL[noticeType(n)]} · ${profileName(n)}`, n.body ? `${n.title} — ${n.body}` : n.title).catch(() => {});
   }
   let content: HTMLElement | undefined = $state();
   let error = $state<string | null>(null);
@@ -291,6 +298,41 @@
     return open(kind, id, person.id);
   }
 
+  // Google image search: a picture in the shown page, or one from the PC (opens Google
+  // Lens in a new tab of the shown ID, with matching images and the sites they are on).
+  let imageMenu = $state(false);
+  let imageFile: HTMLInputElement | undefined = $state();
+  async function uploadForSearch(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    imageMenu = false;
+    if (file.size > 20_000_000) {
+      error = 'That picture is too big (20 MB at most).';
+      return;
+    }
+    const data = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ''));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+    await run(() => api.imageSearchUpload(file.name, file.type || 'image/jpeg', data));
+  }
+
+  // Restore Tabs: brings back the tabs closed lately (each where it was, still signed in).
+  let restoredNote = $state<string | null>(null);
+  async function restoreTabs() {
+    try {
+      const n = await api.restoreTabs();
+      restoredNote = `${n} tab${n === 1 ? '' : 's'} restored`;
+    } catch (e) {
+      restoredNote = errorText(e);
+    }
+    setTimeout(() => (restoredNote = null), 5000);
+  }
+
   // Where the bell was opened from (a page, or another screen), for the inbox's Back.
   let beforeInbox = $state<{ tab: number | null; view: View } | null>(null);
 
@@ -438,6 +480,8 @@
           {/each}
           <button class="icon-btn new" onclick={() => run(() => api.newTab())} aria-label="New tab" title="New tab (Ctrl+T)"><Icon name="plus" size={16} /></button>
           {#if pages.can_reopen}<button class="icon-btn new" onclick={() => run(() => api.reopenTab())} aria-label="Reopen closed tab" title="Reopen the tab you closed last (Ctrl+Shift+T)"><Icon name="back" size={15} /></button>{/if}
+          {#if pages.can_reopen}<button class="btn small" onclick={restoreTabs} title="Restore Tabs: bring back every tab closed lately, where it was and still signed in"><Icon name="restore" size={14} /> Restore tabs</button>{/if}
+          {#if restoredNote}<span class="chip">{restoredNote}</span>{/if}
         </div>
       {:else}
         <strong class="screen">{view === 'person' && person ? `${displayName(person)}’s profiles` : ({ people: 'People', profiles: 'X profiles', inbox: 'Notifications', logins: 'Saved logins', person: 'Profiles', home: dashboard ? (isAdmin(me.role) ? 'Command Center' : 'Team Dashboard') : 'Home' })[view]}</strong>
@@ -481,10 +525,24 @@
       {#if !online}<span class="chip warn">Offline · retrying</span>{/if}
       {#if error}<span class="chip warn" title={error}>{error}</span>{/if}
       {#if update}<button class="btn small primary" disabled={updating} onclick={restartToUpdate} title="Version {update.version} is downloaded. Your tabs come back after the restart.">{updating ? 'Restarting…' : `Restart to update (${update.version})`}</button>{/if}
+      {#if imageMenu}
+        <span class="image-menu" role="group" aria-label="Google image search">
+          <button class="btn small" disabled={!activeTab} title={activeTab ? 'Then click a picture in the page' : 'Open an ID first'} onclick={() => { imageMenu = false; void run(() => api.pageAction('image-pick')); }}>Picture on this page</button>
+          <button class="btn small" title="Choose a picture from this PC" onclick={() => imageFile?.click()}>From PC</button>
+          <button class="icon-btn" aria-label="Close" onclick={() => (imageMenu = false)}><Icon name="close" size={14} /></button>
+        </span>
+      {/if}
+      {#if pages.can_reopen && !activeTab}<button class="btn small" onclick={restoreTabs} title="Restore Tabs: bring back every tab closed lately, where it was and still signed in"><Icon name="restore" size={14} /> Restore tabs</button>{/if}
+      {#if restoredNote && !activeTab}<span class="chip">{restoredNote}</span>{/if}
+      <input type="file" accept="image/*" hidden bind:this={imageFile} onchange={uploadForSearch} />
+      <button class="icon-btn" class:on={imageMenu} onclick={() => (imageMenu = !imageMenu)} aria-label="Google image search" title="Google image search: find where a picture appears online"><Icon name="image" /></button>
       <button class="icon-btn" onclick={async () => { await show(view); boostAsk = true; }} aria-label="Booster" title="Booster: clear caches, keep X and Discord sign-ins"><Icon name="zap" /></button>
-      <button class="icon-btn bell" class:on={!activeTab && view === 'inbox'} onclick={() => show('inbox')} aria-label="Notifications" title="Notifications">
-        <Icon name="bell" />{#if unreadNotices}<span class="badge">{unreadNotices > 99 ? '99+' : unreadNotices}</span>{/if}
-      </button>
+      {#each (['x', 'discord'] as const) as ring (ring)}
+        {@const count = ring === 'x' ? unreadX : unreadDiscord}
+        <button class="icon-btn bell ring-{ring}" class:on={!activeTab && view === 'inbox' && inboxPlatform === ring} onclick={() => { inboxPlatform = ring; void show('inbox'); }} aria-label="{ring === 'x' ? 'X' : 'Discord'} notifications" title="{ring === 'x' ? 'X' : 'Discord'} notifications">
+          <Icon name={ring === 'x' ? 'x' : 'discord'} size={17} />{#if count}<span class="badge">{count > 99 ? '99+' : count}</span>{/if}
+        </button>
+      {/each}
     </div>
     <div class="content" bind:this={content}>
       {#if !pages.active}
@@ -495,7 +553,7 @@
         {:else if view === 'logins' && showLogins}
           <SavedLogins />
         {:else if view === 'inbox'}
-          <Inbox {inbox} {profileName} onOpen={openNotice} onBack={leaveInbox} me={me.id} {manager} bind:filter={noticeFilter} />
+          <Inbox {inbox} {profileName} onOpen={openNotice} onBack={leaveInbox} me={me.id} {manager} wide={isAdmin(me.role) || me.role === 'sales_head'} bind:platform={inboxPlatform} bind:filter={noticeFilter} />
         {:else if view === 'person' && person}
           {#key person.id}
             <People {session} liveKeys={openKeys} onOpen={openForPerson} focus={person.id} onBack={backToDashboard} />
@@ -557,7 +615,11 @@
   .notice-pop.discord { border-color: #5865f2; background: rgba(88, 101, 242, 0.12); }
   @keyframes pop-in { from { transform: translateY(-4px); opacity: 0; } to { transform: none; opacity: 1; } }
   .bell { position: relative; }
+  .image-menu { display: inline-flex; gap: 6px; align-items: center; }
   .bell.on { color: var(--accent); background: var(--accent-soft); }
+  .ring-x .badge { background: #111; }
+  .ring-discord .badge { background: #5865f2; }
+  .ring-discord { color: #5865f2; }
   .badge { position: absolute; top: 2px; right: 0; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-size: 10px; font-weight: 700; display: grid; place-items: center; }
   .me { display: flex; align-items: center; gap: 4px; border-top: 1px solid var(--line); padding: 12px 4px 0; }
   .who { flex: 1; display: grid; min-width: 0; padding-left: 6px; }

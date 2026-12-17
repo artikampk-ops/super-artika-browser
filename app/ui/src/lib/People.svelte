@@ -372,6 +372,21 @@
             <div class="follow-card team"><span>Team Total</span><strong>{personFollows.team.total}</strong></div>
           {/if}
         </div>
+        {@const ids = (follows?.profiles ?? []).filter(x => x.user_id === p.id)}
+        <details class="by-id">
+          <summary>Following by ID · {displayName(p)}</summary>
+          <table>
+            <thead><tr><th>X ID</th><th>Today</th><th>Total</th><th>Last follow</th></tr></thead>
+            <tbody>
+              {#each ids as row (row.profile_id ?? row.name)}
+                <tr><td>{row.name}</td><td>{row.today}</td><td>{row.total}</td><td>{row.last_at ? new Date(row.last_at * 1000).toLocaleString() : '–'}</td></tr>
+              {:else}
+                <tr><td colspan="4" class="muted">No follows yet.</td></tr>
+              {/each}
+            </tbody>
+            <tfoot><tr><th>Total Following</th><th>{personFollows.today}</th><th>{personFollows.total}</th><th></th></tr></tfoot>
+          </table>
+        </details>
       {/if}
 
       <section class="card">
@@ -478,6 +493,11 @@
   .people { height: 100%; display: grid; grid-template-columns: 320px 1fr; min-height: 0; }
   .people.focused { grid-template-columns: 1fr; }
   .follow-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .by-id { border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); padding: 10px 14px; font-size: 13px; }
+  .by-id summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+  .by-id table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+  .by-id th, .by-id td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+  .by-id tfoot th { border-bottom: 0; color: var(--accent); }
   .follow-card { display: grid; gap: 4px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
   .follow-card span { font-size: 12px; color: var(--muted); font-weight: 600; }
   .follow-card strong { font-family: var(--disp); font-size: 24px; color: var(--accent); }
