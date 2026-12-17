@@ -10,6 +10,7 @@
   import IdSearch from './IdSearch.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import FollowReport from './FollowReport.svelte';
+  import FollowById from './FollowById.svelte';
   import Icon from './Icon.svelte';
   import PersonForm from './PersonForm.svelte';
   import Profiles from './Profiles.svelte';
@@ -38,6 +39,11 @@
   let people = $state<DirectoryUser[]>([]);
   // Following counter: follows made in X through Super ARTIKA by the team (everyone, for admins).
   let follows = $state<FollowCounts | null>(null);
+  // The ID-wise counter for the whole team (everyone, for admins): each agent's X IDs.
+  const teamById = $derived.by(() => {
+    const names = new Map(people.map(p => [p.id, displayName(p)]));
+    return (follows?.profiles ?? []).map(r => ({ key: `${r.user_id}-${r.profile_id}`, name: r.name, agent: names.get(r.user_id) ?? (r.user_id === me.id ? displayName(me) : 'Agent'), today: r.today, total: r.total, last_at: r.last_at }));
+  });
   let followsError = $state<string | null>(null);
   // The last 14 work days (11:00 to 11:00, named after the evening the shift starts on),
   // oldest first, with days without follows as 0. Before 11:00 it is still yesterday's.
@@ -235,6 +241,7 @@
       {#if admin || canManage(me.role)}
         <div class="stats follow-panel" aria-label="Following counter">
           <div class="stat follow"><span>Following Today</span><strong>{follows ? follows.today : '–'}</strong></div>
+          {#if follows}<FollowById rows={teamById} today={follows.today} total={follows.total} />{/if}
           <p class="muted follow-note">{followsError ?? 'Today resets at 11:00 AM; earlier days stay in the Following Calendar.'}</p>
         </div>
         <nav class="tabs">

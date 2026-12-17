@@ -4,6 +4,7 @@
   import IdSearch from './IdSearch.svelte';
   import { api, pageKey } from './api';
   import Icon from './Icon.svelte';
+  import FollowById from './FollowById.svelte';
 
   let { session, liveKeys, onOpen }: { session: SessionView; liveKeys: string[]; onOpen: (kind: PageKind, id: number) => void } = $props();
 
@@ -15,9 +16,9 @@
     const counted = (follows?.profiles ?? []).filter(p => p.user_id === session.user.id);
     const rows = session.workspace.profiles.map(p => {
       const c = counted.find(x => x.profile_id === p.id);
-      return { key: `p${p.id}`, name: p.name, today: c?.today ?? 0, total: c?.total ?? 0 };
+      return { key: `p${p.id}`, name: p.name, today: c?.today ?? 0, total: c?.total ?? 0, last_at: c?.last_at ?? null };
     });
-    for (const c of counted) if (!session.workspace.profiles.some(p => p.id === c.profile_id)) rows.push({ key: `o${c.profile_id}`, name: c.name, today: c.today, total: c.total });
+    for (const c of counted) if (!session.workspace.profiles.some(p => p.id === c.profile_id)) rows.push({ key: `o${c.profile_id}`, name: c.name, today: c.today, total: c.total, last_at: c.last_at });
     return rows.sort((a, b) => b.total - a.total);
   });
   onMount(() => {
@@ -51,20 +52,7 @@
     {#if follows}
       <div class="follows" aria-label="Your following counter">
         <div class="follow"><span>Following Today</span><strong>{mine.today}</strong></div>
-        <details class="by-id">
-          <summary>Following by ID</summary>
-          <table>
-            <thead><tr><th>X ID</th><th>Today</th><th>Total</th></tr></thead>
-            <tbody>
-              {#each byId as row (row.key)}
-                <tr><td>{row.name}</td><td>{row.today}</td><td>{row.total}</td></tr>
-              {:else}
-                <tr><td colspan="3" class="muted">No X IDs yet.</td></tr>
-              {/each}
-            </tbody>
-            <tfoot><tr><th>Total Following</th><th>{mine.today}</th><th>{mine.total}</th></tr></tfoot>
-          </table>
-        </details>
+        <FollowById rows={byId} today={mine.today} total={mine.total} />
       </div>
     {/if}
   </header>
@@ -106,13 +94,7 @@
   .body span { font-size: 12px; }
   .live { position: absolute; top: 10px; right: 10px; background: var(--accent-soft); color: var(--accent); }
   .empty { margin-top: 40px; text-align: center; }
-  .follows { display: grid; gap: 8px; justify-items: end; }
-  .by-id { min-width: 260px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); padding: 8px 12px; font-size: 13px; }
-  .by-id summary { cursor: pointer; font-weight: 600; color: var(--accent); }
-  .by-id table { width: 100%; border-collapse: collapse; margin-top: 8px; }
-  .by-id th, .by-id td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); }
-  .by-id td + td, .by-id th + th { text-align: right; }
-  .by-id tfoot th { border-bottom: 0; color: var(--accent); }
+  .follows { display: flex; gap: 8px; align-items: center; }
   .follow { display: grid; gap: 2px; min-width: 130px; padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
   .follow span { font-size: 12px; color: var(--muted); font-weight: 600; }
   .follow strong { font-family: var(--disp); font-size: 22px; color: var(--accent); }

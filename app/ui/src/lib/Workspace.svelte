@@ -480,8 +480,6 @@
           {/each}
           <button class="icon-btn new" onclick={() => run(() => api.newTab())} aria-label="New tab" title="New tab (Ctrl+T)"><Icon name="plus" size={16} /></button>
           {#if pages.can_reopen}<button class="icon-btn new" onclick={() => run(() => api.reopenTab())} aria-label="Reopen closed tab" title="Reopen the tab you closed last (Ctrl+Shift+T)"><Icon name="back" size={15} /></button>{/if}
-          {#if pages.can_reopen}<button class="btn small" onclick={restoreTabs} title="Restore Tabs: bring back every tab closed lately, where it was and still signed in"><Icon name="restore" size={14} /> Restore tabs</button>{/if}
-          {#if restoredNote}<span class="chip">{restoredNote}</span>{/if}
         </div>
       {:else}
         <strong class="screen">{view === 'person' && person ? `${displayName(person)}’s profiles` : ({ people: 'People', profiles: 'X profiles', inbox: 'Notifications', logins: 'Saved logins', person: 'Profiles', home: dashboard ? (isAdmin(me.role) ? 'Command Center' : 'Team Dashboard') : 'Home' })[view]}</strong>
@@ -532,10 +530,10 @@
           <button class="icon-btn" aria-label="Close" onclick={() => (imageMenu = false)}><Icon name="close" size={14} /></button>
         </span>
       {/if}
-      {#if pages.can_reopen && !activeTab}<button class="btn small" onclick={restoreTabs} title="Restore Tabs: bring back every tab closed lately, where it was and still signed in"><Icon name="restore" size={14} /> Restore tabs</button>{/if}
-      {#if restoredNote && !activeTab}<span class="chip">{restoredNote}</span>{/if}
+      <button class="btn small" onclick={restoreTabs} title="Restore Tabs: bring back every tab closed lately, where it was and still signed in"><Icon name="restore" size={14} /> Restore tabs</button>
+      {#if restoredNote}<span class="chip">{restoredNote}</span>{/if}
       <input type="file" accept="image/*" hidden bind:this={imageFile} onchange={uploadForSearch} />
-      <button class="icon-btn" class:on={imageMenu} onclick={() => (imageMenu = !imageMenu)} aria-label="Google image search" title="Google image search: find where a picture appears online"><Icon name="image" /></button>
+      <button class="btn small" class:on={imageMenu} onclick={() => (imageMenu = !imageMenu)} title="Google reverse image search: find where a picture appears online"><Icon name="image" size={15} /> Image search</button>
       <button class="icon-btn" onclick={async () => { await show(view); boostAsk = true; }} aria-label="Booster" title="Booster: clear caches, keep X and Discord sign-ins"><Icon name="zap" /></button>
       {#each (['x', 'discord'] as const) as ring (ring)}
         {@const count = ring === 'x' ? unreadX : unreadDiscord}
