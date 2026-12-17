@@ -804,7 +804,7 @@ async fn open_profile(app: AppHandle, state: State<'_, AppState>, kind: String, 
     let changes = {
         let mut p = state.pages.lock().unwrap();
         let has_tabs = p.tabs.all().iter().any(|t| t.key == key);
-        if !has_tabs {
+        if !p.tabs.all().iter().any(|t| t.key == key && t.live()) {
             check_x_limit(&role, &p.tabs, &key, &kind)?;
         }
         let carried = if has_tabs { None } else { p.tabs.active().and_then(|t| carry_over_url(t, &kind)) };
@@ -860,11 +860,11 @@ fn check_x_limit(role: &str, tabs: &Tabs, key: &str, kind: &str) -> Result<(), S
     if !matches!(role, "team_lead" | "assistant_team_lead") {
         return Ok(());
     }
-    let open: std::collections::HashSet<&str> = tabs.all().iter().filter(|t| t.kind == "x").map(|t| t.key.as_str()).collect();
+    let open: std::collections::HashSet<&str> = tabs.all().iter().filter(|t| t.kind == "x" && t.live()).map(|t| t.key.as_str()).collect();
     if open.contains(key) || open.len() < TEAM_LEAD_MAX_X_IDS {
         return Ok(());
     }
-    Err(format!("Team Leaders can have at most {TEAM_LEAD_MAX_X_IDS} X IDs open at a time. Close all tabs of one X ID first."))
+    Err(format!("Team Leaders can have at most {TEAM_LEAD_MAX_X_IDS} X IDs loaded at a time. Close the tabs of one X ID first (the × on each of its tabs)."))
 }
 
 fn check_profile(state: &State<'_, AppState>, kind: &str, id: i64, owner: Option<i64>) -> Result<i64, String> {
@@ -900,7 +900,14 @@ async fn reopen_tab(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn show_tab(app: AppHandle, state: State<'_, AppState>, id: u64) -> Result<(), String> {
-    let changes = state.pages.lock().unwrap().tabs.show(id);
+    let role = state.session.lock().unwrap().current.as_ref().map(|c| c.user.role.clone()).unwrap_or_default();
+    let changes = {
+        let mut p = state.pages.lock().unwrap();
+        if let Some(tab) = p.tabs.get(id).filter(|t| !t.live()).map(|t| (t.key.clone(), t.kind.clone())) {
+            check_x_limit(&role, &p.tabs, &tab.0, &tab.1)?;
+        }
+        p.tabs.show(id)
+    };
     apply(&app, changes)
 }
 

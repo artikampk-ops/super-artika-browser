@@ -4,6 +4,7 @@
   import ConfirmDialog from './ConfirmDialog.svelte';
   import LoginDialog from './LoginDialog.svelte';
   import Icon from './Icon.svelte';
+  import FollowById from './FollowById.svelte';
   import PersonForm from './PersonForm.svelte';
   import MoveDialog from './MoveDialog.svelte';
   import TextDialog from './TextDialog.svelte';
@@ -367,26 +368,12 @@
       {#if personFollows}
         <div class="follow-cards" aria-label="Following counter for {displayName(p)}">
           <div class="follow-card"><span>Following Today</span><strong>{personFollows.today}</strong></div>
+          <FollowById rows={(follows?.profiles ?? []).filter(x => x.user_id === p.id).map(x => ({ key: String(x.profile_id ?? x.name), name: x.name, today: x.today, total: x.total, last_at: x.last_at }))} today={personFollows.today} total={personFollows.total} />
           {#if personFollows.team}
             <div class="follow-card team"><span>Team Today</span><strong>{personFollows.team.today}</strong></div>
             <div class="follow-card team"><span>Team Total</span><strong>{personFollows.team.total}</strong></div>
           {/if}
         </div>
-        {@const ids = (follows?.profiles ?? []).filter(x => x.user_id === p.id)}
-        <details class="by-id">
-          <summary>Following by ID · {displayName(p)}</summary>
-          <table>
-            <thead><tr><th>X ID</th><th>Today</th><th>Total</th><th>Last follow</th></tr></thead>
-            <tbody>
-              {#each ids as row (row.profile_id ?? row.name)}
-                <tr><td>{row.name}</td><td>{row.today}</td><td>{row.total}</td><td>{row.last_at ? new Date(row.last_at * 1000).toLocaleString() : '–'}</td></tr>
-              {:else}
-                <tr><td colspan="4" class="muted">No follows yet.</td></tr>
-              {/each}
-            </tbody>
-            <tfoot><tr><th>Total Following</th><th>{personFollows.today}</th><th>{personFollows.total}</th><th></th></tr></tfoot>
-          </table>
-        </details>
       {/if}
 
       <section class="card">
@@ -492,12 +479,8 @@
 <style>
   .people { height: 100%; display: grid; grid-template-columns: 320px 1fr; min-height: 0; }
   .people.focused { grid-template-columns: 1fr; }
-  .follow-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
-  .by-id { border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); padding: 10px 14px; font-size: 13px; }
-  .by-id summary { cursor: pointer; font-weight: 600; color: var(--accent); }
-  .by-id table { width: 100%; border-collapse: collapse; margin-top: 8px; }
-  .by-id th, .by-id td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
-  .by-id tfoot th { border-bottom: 0; color: var(--accent); }
+  .follow-cards { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .follow-cards .follow-card { min-width: 150px; }
   .follow-card { display: grid; gap: 4px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
   .follow-card span { font-size: 12px; color: var(--muted); font-weight: 600; }
   .follow-card strong { font-family: var(--disp); font-size: 24px; color: var(--accent); }
