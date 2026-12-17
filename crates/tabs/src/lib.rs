@@ -59,6 +59,13 @@ pub struct Tab {
     /// The tab a link was opened from ("open in new tab"); closing this tab goes back to it.
     #[serde(skip)]
     pub opener: Option<u64>,
+    /// The addresses this tab has shown, in order, and where in them it is now: its own
+    /// Back/Forward history, kept when the page is suspended or reloads (the page's own
+    /// history is then empty, and X's back arrow would go to Home).
+    #[serde(skip)]
+    pub trail: Vec<String>,
+    #[serde(skip)]
+    pub pos: usize,
 }
 
 impl Tab {
@@ -172,7 +179,7 @@ impl Tabs {
     pub fn add(&mut self, key: &str, kind: &str, profile: i64, owner: i64, url: &str, title: &str) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.tabs.push(Tab { id, key: key.into(), kind: kind.into(), profile, owner, url: url.into(), title: title.into(), label: None, last_used: 0, opener: None });
+        self.tabs.push(Tab { id, key: key.into(), kind: kind.into(), profile, owner, url: url.into(), title: title.into(), label: None, last_used: 0, opener: None, trail: Vec::new(), pos: 0 });
         id
     }
 
@@ -342,9 +349,12 @@ impl Tabs {
     pub fn update(&mut self, label: &str, url: Option<&str>, title: Option<&str>) -> bool {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.label.as_deref() == Some(label)) else { return false };
         let mut changed = false;
-        if let Some(url) = url.filter(|u| !u.is_empty() && *u != tab.url) {
-            tab.url = url.to_string();
-            changed = true;
+        if let Some(url) = url.filter(|u| !u.is_empty()) {
+            note_in_trail(tab, url);
+            if url != tab.url {
+                tab.url = url.to_string();
+                changed = true;
+            }
         }
         if let Some(title) = title.filter(|t| *t != tab.title) {
             tab.title = title.to_string();
@@ -396,9 +406,77 @@ impl Tabs {
     }
 }
 
+/// Most addresses one tab remembers for Back.
+const TRAIL_KEPT: usize = 100;
+
+/// Records an address the tab now shows: a step back or forward along its trail when it is
+/// the address there, otherwise a new step (dropping the ones ahead, as a browser does).
+fn note_in_trail(tab: &mut Tab, url: &str) {
+    if tab.trail.is_empty() {
+        tab.trail.push(url.to_string());
+        tab.pos = 0;
+        return;
+    }
+    tab.pos = tab.pos.min(tab.trail.len() - 1);
+    if tab.trail[tab.pos] == url {
+        return;
+    }
+    if tab.pos > 0 && tab.trail[tab.pos - 1] == url {
+        tab.pos -= 1;
+    } else if tab.trail.get(tab.pos + 1).is_some_and(|u| u == url) {
+        tab.pos += 1;
+    } else {
+        tab.trail.truncate(tab.pos + 1);
+        tab.trail.push(url.to_string());
+        if tab.trail.len() > TRAIL_KEPT {
+            tab.trail.remove(0);
+        }
+        tab.pos = tab.trail.len() - 1;
+    }
+}
+
+impl Tab {
+    /// The address Back goes to by the tab's own trail.
+    pub fn back_url(&self) -> Option<&str> {
+        self.pos.checked_sub(1).and_then(|i| self.trail.get(i)).map(String::as_str)
+    }
+
+    /// The address Forward goes to by the tab's own trail.
+    pub fn forward_url(&self) -> Option<&str> {
+        self.trail.get(self.pos + 1).map(String::as_str)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_tab_keeps_its_own_back_trail() {
+        let mut tabs = Tabs::new(10);
+        let (id, _) = tabs.open("x-u1-p1", "x", 1, 1, "https://x.com/home");
+        let label = tabs.get(id).unwrap().label.clone().unwrap();
+        for url in ["https://x.com/home", "https://x.com/a/status/1", "https://x.com/a", "https://x.com/b"] {
+            tabs.update(&label, Some(url), None);
+        }
+        let tab = tabs.get(id).unwrap();
+        assert_eq!(tab.back_url(), Some("https://x.com/a"));
+        assert_eq!(tab.forward_url(), None);
+        // Back twice, then forward once: the trail stays.
+        tabs.update(&label, Some("https://x.com/a"), None);
+        tabs.update(&label, Some("https://x.com/a/status/1"), None);
+        let tab = tabs.get(id).unwrap();
+        assert_eq!((tab.back_url(), tab.forward_url()), (Some("https://x.com/home"), Some("https://x.com/a")));
+        tabs.update(&label, Some("https://x.com/a"), None);
+        assert_eq!(tabs.get(id).unwrap().back_url(), Some("https://x.com/a/status/1"));
+        // A new page drops what was ahead.
+        tabs.update(&label, Some("https://x.com/c"), None);
+        let tab = tabs.get(id).unwrap();
+        assert_eq!((tab.back_url(), tab.forward_url()), (Some("https://x.com/a"), None));
+        // Suspended and shown again: the trail is still there.
+        tabs.suspend(id);
+        assert_eq!(tabs.get(id).unwrap().back_url(), Some("https://x.com/a"));
+    }
 
     fn live(t: &Tabs) -> Vec<u64> {
         t.all().iter().filter(|t| t.live()).map(|t| t.id).collect()

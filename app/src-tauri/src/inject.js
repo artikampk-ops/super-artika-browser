@@ -266,6 +266,21 @@
   // https://artika.invalid/key/<name>; the app intercepts it and never opens it.
   const nativeOpen = window.open;
   const shortcut = name => { try { nativeOpen.call(window, 'https://artika.invalid/key/' + name, '_blank'); } catch { /* ignore */ } };
+
+  // ---- X's back arrow: back to the page before, never straight to Home ----
+  // X's arrow goes to Home when X has no history of its own, as after the page reloaded
+  // (a tab opened for another ID, a page brought back after memory saving). It then goes
+  // back like the browser does, or, with no history in the page, by the tab's own trail.
+  if (isX) {
+    document.addEventListener('click', e => {
+      const arrow = e.target && e.target.closest && e.target.closest('[data-testid="app-bar-back"]');
+      if (!arrow || e.button !== 0) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (window.navigation && navigation.canGoBack === false) shortcut('page-back');
+      else history.back();
+    }, true);
+  }
   window.addEventListener('keydown', e => {
     const k = e.key && e.key.length === 1 ? e.key.toLowerCase() : e.key;
     let name = null;

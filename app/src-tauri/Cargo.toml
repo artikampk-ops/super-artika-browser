@@ -1,6 +1,6 @@
 [package]
 name = "super-artika"
-version = "0.11.20"
+version = "0.12.0"
 description = "Super ARTIKA Browser"
 edition = "2021"
 publish = false
@@ -10,7 +10,7 @@ license = "UNLICENSED"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2.12", features = ["unstable"] }
+tauri = { version = "2.12", features = ["unstable", "tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # logins.rs: 2FA codes (TOTP).
@@ -21,6 +21,8 @@ tokio = { version = "1", features = ["sync", "time"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-single-instance = "2"
+# Windows notifications while the window is closed to the tray or in the background.
+tauri-plugin-notification = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 artika-api = { path = "../../crates/api" }
 artika-policy = { path = "../../crates/policy" }

@@ -65,6 +65,9 @@ pub struct Notice {
     pub owner_name: String,
     pub profile_name: String,
     pub room: String,
+    /// The agent's team leader (team notices), for the room / team leader filters.
+    pub team_lead_id: Option<i64>,
+    pub team_lead: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -154,6 +157,8 @@ impl Inbox {
         item.owner_name = if n.owner_name.is_empty() { n.owner_username.clone() } else { n.owner_name.clone() };
         item.profile_name = n.profile_name.clone();
         item.room = n.room.clone();
+        item.team_lead_id = n.team_lead_id;
+        item.team_lead = n.team_lead.clone();
         Some(item.clone())
     }
 
@@ -676,7 +681,7 @@ mod tests {
         let mut inbox = Inbox::default();
         let team = artika_api::TeamNotice {
             id: 7, owner: 9, owner_username: "ST-001SE01".into(), owner_name: "Ali".into(), room: "ST-001".into(),
-            kind: "x".into(), profile: 12, profile_name: "@ali_x".into(), title: "New message".into(), body: "hi".into(), at: 1_000,
+            kind: "x".into(), profile: 12, profile_name: "@ali_x".into(), title: "New message".into(), body: "hi".into(), at: 1_000, team_lead_id: Some(4), team_lead: "Sara".into(),
         };
         let n = inbox.add_team(&team, false).expect("added");
         assert_eq!((n.key.as_str(), n.team, n.owner_name.as_str(), n.room.as_str(), n.read), ("x-u9-p12", true, "Ali", "ST-001", false));

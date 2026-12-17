@@ -51,6 +51,24 @@
   });
   const rooms = $derived((report?.rooms ?? []).map(r => r.room));
 
+  // The day's records as a spreadsheet file (kept for history after the daily reset).
+  let saved = $state<string | null>(null);
+  async function exportCsv() {
+    const cell = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`;
+    const lines = [['Date', 'Agent Name', 'Agent Code', 'Room', 'Team Leader', 'X ID', 'Following Count', 'Last Follow (date and time)'].map(cell).join(',')];
+    for (const m of rows) {
+      for (const p of m.profiles) {
+        const last = p.last_at ? new Date(p.last_at * 1000).toLocaleString() : '';
+        lines.push([date, m.employee_name || m.username, m.username, m.room, leadName(m.team_lead_id), p.name, p.count, last].map(cell).join(','));
+      }
+    }
+    try {
+      saved = `Saved to ${await api.saveExport(`ARTIKA following ${date}.csv`, lines.join('\r\n'))}`;
+    } catch (e) {
+      saved = errorText(e);
+    }
+  }
+
   async function load() {
     const asked = date;
     loading = true;
@@ -90,6 +108,8 @@
       <input type="date" value={date} max={today} onchange={e => choose((e.currentTarget as HTMLInputElement).value)} aria-label="Report date" />
       <button class="btn small" onclick={() => choose(shiftDay(date, 1))} disabled={date >= today} aria-label="Next day"><Icon name="forward" size={14} /></button>
       {#if date !== today}<button class="btn small" onclick={() => choose(today)}>Today</button>{/if}
+      <button class="btn small" disabled={!rows.length} onclick={exportCsv} title="Save this day's records (agent, code, room, team leader, X ID, count, date and time) to Downloads"><Icon name="download" size={14} /> Download CSV</button>
+      {#if saved}<span class="muted small">{saved}</span>{/if}
     </div>
     <label class="filter">Room
       <select bind:value={room}>

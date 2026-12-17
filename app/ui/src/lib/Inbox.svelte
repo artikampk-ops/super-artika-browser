@@ -4,21 +4,38 @@
   import Icon from './Icon.svelte';
   import { NOTICE_TYPE_LABEL, noticeType, passesNoticeFilter, type NoticeFilter } from './noticeFilter';
 
-  // Notifications from all profiles (1.3.14's bell), shown as a screen of its own, since
-  // pages are drawn above the shell. Team leaders, sales heads and admins also get their
-  // team's IDs here and choose what they see and what pops up: their own IDs only, all
-  // rooms, or one ID; X and Discord separately.
-  let { inbox, profileName, onOpen, me, manager, filter = $bindable() }: {
+  // Notifications from all profiles, shown as a screen of its own (pages are drawn above
+  // the shell): X and Discord apart, each with its own unread count. Team leaders, sales
+  // heads and admins also get their team's IDs here and choose what they see and what
+  // pops up: their own IDs only, all rooms, one agent or one ID; Sale Heads and admins
+  // also one room or one team leader's agents.
+  let { inbox, profileName, onOpen, onBack, me, manager, wide, platform = $bindable(), filter = $bindable() }: {
     inbox: InboxView;
     profileName: (n: Notice) => string;
     onOpen: (n: Notice) => void;
+    onBack: () => void;
     me: number;
     manager: boolean;
+    /** Sale Head or admin: room and team leader filters too. */
+    wide: boolean;
+    platform: 'x' | 'discord';
     filter: NoticeFilter;
   } = $props();
 
-  const shown = $derived(inbox.items.filter(n => passesNoticeFilter(n, filter, me)));
+  const passing = $derived(inbox.items.filter(n => passesNoticeFilter(n, filter, me)));
+  const shown = $derived(passing.filter(n => (platform === 'x' ? n.kind === 'x' : n.kind !== 'x')));
   const unread = $derived(shown.filter(n => !n.read).length);
+  const unreadOf = (p: 'x' | 'discord') => passing.filter(n => !n.read && (p === 'x' ? n.kind === 'x' : n.kind !== 'x')).length;
+
+  // Choices for the room / team leader / agent filters, from the team's notifications.
+  const team = $derived(inbox.items.filter(n => n.team));
+  const rooms = $derived([...new Set(team.map(n => n.room).filter(Boolean))].sort());
+  const leads = $derived(
+    [...new Map(team.filter(n => n.team_lead_id !== null).map(n => [n.team_lead_id as number, { id: n.team_lead_id as number, name: n.team_lead || `Team Leader ${n.team_lead_id}` }])).values()].sort((a, b) => a.name.localeCompare(b.name)),
+  );
+  const persons = $derived(
+    [...new Map(team.map(n => [n.owner, { id: n.owner, name: `${n.owner_name || 'Agent'}${n.room ? ` · ${n.room}` : ''}` }])).values()].sort((a, b) => a.name.localeCompare(b.name)),
+  );
 
   // IDs for "Specific ID": own and the team's, as the ID search knows them.
   let ids = $state<IndexEntry[]>([]);
@@ -49,9 +66,10 @@
 
 <section class="inbox">
   <header>
+    <button class="btn small" onclick={onBack} title="Back to where you were"><Icon name="back" size={15} /> Back</button>
     <div>
       <h2>Notifications</h2>
-      <p class="muted">{unread ? `${unread} unread` : 'All caught up'} · {manager ? ({ mine: 'my IDs only', all: 'all rooms', id: 'one ID' })[filter.mode] : 'from every profile'}</p>
+      <p class="muted">{unread ? `${unread} unread` : 'All caught up'} · {platform === 'x' ? 'X' : 'Discord'} · {manager ? ({ mine: 'my IDs only', all: 'all rooms', id: 'one ID', room: 'one room', lead: 'one team leader', person: 'one agent' })[filter.mode] : 'from every profile'}</p>
     </div>
     <div class="tools">
       <button class="btn small" disabled={!unread} onclick={readShown}><Icon name="check" size={15} /> Mark all read</button>
@@ -59,11 +77,21 @@
     </div>
   </header>
 
+  <div class="seg platforms" role="tablist" aria-label="X or Discord">
+    <button role="tab" class="x" class:on={platform === 'x'} aria-selected={platform === 'x'} onclick={() => (platform = 'x')}><Icon name="x" size={13} /> X notifications{#if unreadOf('x')}<span class="count">{unreadOf('x')}</span>{/if}</button>
+    <button role="tab" class="discord" class:on={platform === 'discord'} aria-selected={platform === 'discord'} onclick={() => (platform = 'discord')}><Icon name="discord" size={13} /> Discord notifications{#if unreadOf('discord')}<span class="count">{unreadOf('discord')}</span>{/if}</button>
+  </div>
+
   <div class="filters" aria-label="Which notifications to show and pop up">
     {#if manager}
       <div class="seg" role="group" aria-label="Whose IDs">
         <button class:on={filter.mode === 'mine'} onclick={() => (filter = { ...filter, mode: 'mine' })}>My IDs only</button>
         <button class:on={filter.mode === 'all'} onclick={() => (filter = { ...filter, mode: 'all' })}>All rooms</button>
+        {#if wide}
+          <button class:on={filter.mode === 'room'} onclick={() => (filter = { ...filter, mode: 'room' })}>Room</button>
+          <button class:on={filter.mode === 'lead'} onclick={() => (filter = { ...filter, mode: 'lead' })}>Team Leader</button>
+        {/if}
+        <button class:on={filter.mode === 'person'} onclick={() => (filter = { ...filter, mode: 'person' })}>Agent</button>
         <button class:on={filter.mode === 'id'} onclick={() => (filter = { ...filter, mode: 'id' })}>Specific ID</button>
       </div>
       {#if filter.mode === 'id'}
@@ -73,11 +101,26 @@
             <option value={pageKey(e.owner, e.kind, e.profile)}>{e.kind === 'x' ? 'X' : 'Discord'} · {e.name}{e.owner === me ? '' : ` · ${e.owner_name || e.owner_username}`}</option>
           {/each}
         </select>
+      {:else if filter.mode === 'room'}
+        <select aria-label="Room" value={filter.room} onchange={e => (filter = { ...filter, room: e.currentTarget.value })}>
+          <option value="">Choose a room…</option>
+          {#each rooms as r (r)}<option value={r}>{r}</option>{/each}
+        </select>
+      {:else if filter.mode === 'lead'}
+        <select aria-label="Team Leader" value={filter.lead ?? ''} onchange={e => (filter = { ...filter, lead: e.currentTarget.value ? Number(e.currentTarget.value) : null })}>
+          <option value="">Choose a Team Leader…</option>
+          {#each leads as l (l.id)}<option value={l.id}>{l.name}</option>{/each}
+        </select>
+      {:else if filter.mode === 'person'}
+        <select aria-label="Agent" value={filter.person ?? ''} onchange={e => (filter = { ...filter, person: e.currentTarget.value ? Number(e.currentTarget.value) : null })}>
+          <option value="">Choose an agent…</option>
+          {#each persons as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
+        </select>
       {/if}
     {/if}
-    <div class="seg" role="group" aria-label="Sources">
-      <button class:on={filter.x} title="X notifications" onclick={() => (filter = { ...filter, x: !filter.x })}><Icon name="x" size={13} /> X</button>
-      <button class:on={filter.discord} title="Discord notifications" onclick={() => (filter = { ...filter, discord: !filter.discord })}><Icon name="discord" size={13} /> Discord</button>
+    <div class="seg" role="group" aria-label="Pop-ups">
+      <button class:on={filter.x} title="Show X notifications and pop-ups" onclick={() => (filter = { ...filter, x: !filter.x })}><Icon name="x" size={13} /> X pop-ups</button>
+      <button class:on={filter.discord} title="Show Discord notifications and pop-ups" onclick={() => (filter = { ...filter, discord: !filter.discord })}><Icon name="discord" size={13} /> Discord pop-ups</button>
     </div>
     <div class="seg" role="group" aria-label="Types">
       <button class:on={filter.message} onclick={() => (filter = { ...filter, message: !filter.message })}>Messages</button>
@@ -120,6 +163,11 @@
   header p { margin: 4px 0 0; }
   .tools { display: flex; gap: 8px; }
   .filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .platforms { align-self: start; }
+  .platforms button { padding: 9px 16px; font-size: 14px; }
+  .platforms button.x.on { background: #111; color: #fff; }
+  .platforms button.discord.on { background: #5865f2; color: #fff; }
+  .count { margin-left: 6px; min-width: 18px; padding: 0 6px; border-radius: 99px; background: #e5484d; color: #fff; font-size: 11px; font-weight: 700; }
   .seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: 10px; overflow: hidden; }
   .seg button { border: 0; background: var(--card); color: var(--muted); padding: 7px 12px; font-size: 13px; display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
   .seg button + button { border-left: 1px solid var(--line-2); }

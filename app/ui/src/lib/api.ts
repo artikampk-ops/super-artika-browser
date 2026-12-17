@@ -98,6 +98,8 @@ export interface FollowCounts {
   members: { user_id: number; total: number; today: number }[];
   /** Days with follows in the last 14, oldest first ("2026-12-09"). */
   days: { day: string; count: number }[];
+  /** Per person and X ID: total, today and the last follow (seconds since 1970). */
+  profiles?: { user_id: number; profile_id: number | null; name: string; total: number; today: number; last_at: number | null }[];
 }
 
 /** One work day's following report (11:00 that day to 11:00 the next, local time). */
@@ -116,7 +118,7 @@ export interface FollowReport {
     room: string;
     team_lead_id: number | null;
     total: number;
-    profiles: { profile_id: number | null; name: string; count: number }[];
+    profiles: { profile_id: number | null; name: string; count: number; last_at?: number | null }[];
   }[];
   rooms: { room: string; total: number }[];
   team_leads: { user_id: number; username: string; employee_name: string }[];
@@ -228,6 +230,9 @@ export interface Notice {
   owner_name: string;
   profile_name: string;
   room: string;
+  /** The agent's team leader (team notices). */
+  team_lead_id: number | null;
+  team_lead: string;
 }
 
 export interface InboxView {
@@ -265,7 +270,7 @@ export const api = {
   setPageBounds: (x: number, y: number, width: number, height: number, ratio: number) => invoke<void>('set_page_bounds', { x, y, width, height, ratio }),
   showHome: () => invoke<void>('show_home'),
   openProfile: (kind: PageKind, id: number, owner?: number) => invoke<void>('open_profile', { kind, id, owner: owner ?? null }),
-  pageAction: (action: 'back' | 'forward' | 'reload' | 'chat') => invoke<void>('page_action', { action }),
+  pageAction: (action: 'back' | 'forward' | 'reload' | 'chat' | 'image-pick') => invoke<void>('page_action', { action }),
   /** Zooms the shown tab's site; the new level arrives with the pages event. */
   zoomPage: (direction: 'in' | 'out' | 'reset') => invoke<number>('zoom_page', { direction }).then(() => {}),
   showTab: (id: number) => invoke<void>('show_tab', { id }),
@@ -309,6 +314,10 @@ export const api = {
   followCounts: () => invoke<FollowCounts>('follow_counts', { utcOffsetMinutes: -new Date().getTimezoneOffset() }),
   /** The following report for the work day starting at 11:00 on `date` (YYYY-MM-DD). */
   followReport: (date: string) => invoke<FollowReport>('follow_report', { date, utcOffsetMinutes: -new Date().getTimezoneOffset() }),
+  saveExport: (name: string, text: string) => invoke<string>('save_export', { name, text }),
+  desktopNotify: (title: string, body: string) => invoke<void>('desktop_notify', { title, body }),
+  restoreTabs: () => invoke<number>('restore_closed_tabs'),
+  imageSearchUpload: (name: string, mime: string, data: string) => invoke<void>('image_search_upload', { name, mime, data }),
   userWorkspace: (userId: number) => invoke<Workspace>('user_workspace', { userId }),
   /** Every X profile and Discord account the signed-in user can reach (own, branch, or all for admins). */
   searchIndex: () => invoke<IndexEntry[]>('search_index'),

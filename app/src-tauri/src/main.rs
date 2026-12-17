@@ -18,6 +18,7 @@ mod notify;
 mod pages;
 mod team;
 mod transfer;
+mod tray;
 mod upkeep;
 mod updates;
 mod zoom;
@@ -319,6 +320,13 @@ fn page_events(app: AppHandle) -> pages::Events {
             // Off the main thread: opening a tab waits for the main thread.
             std::thread::spawn(move || {
                 if url.host_str() == Some("artika.invalid") {
+                    // A picture picked for Google image search (see IMAGE_PICK_JS).
+                    if url.path() == "/lens" {
+                        if let Some((_, src)) = url.query_pairs().find(|(k, _)| k == "u") {
+                            let _ = open_lens(&app, &src);
+                        }
+                        return;
+                    }
                     if let Some(name) = url.path().strip_prefix("/key/") {
                         page_shortcut(&app, name);
                     }
@@ -429,11 +437,138 @@ fn page_shortcut(app: &AppHandle, name: &str) {
         }
         "zoom-in" | "zoom-out" | "zoom-reset" => drop(change_zoom(app, &name[5..])),
         "reopen-tab" => drop(reopen_closed_tab(app)),
+        // X's own back arrow, when the page has no history of its own (see inject.js).
+        "page-back" => drop(page_action(app.clone(), app.state::<AppState>(), "back".into())),
         _ => {}
     }
 }
 
 /// Ctrl+Shift+T: the most recently closed tab comes back, signed in, at its last address.
+/// Google image search (Google Lens) of a picture on the web: a new tab in the shown tab's
+/// profile with Google's matching images and the sites they appear on.
+fn open_lens(app: &AppHandle, picture: &str) -> Result<(), String> {
+    let picture = Url::parse(picture).ok().filter(|u| matches!(u.scheme(), "http" | "https")).ok_or("That picture has no web address to search with.")?;
+    let mut lens = Url::parse("https://lens.google.com/uploadbyurl").unwrap();
+    lens.query_pairs_mut().append_pair("url", picture.as_str());
+    new_tab_in_active(app, Some(lens.as_str()))
+}
+
+/// Pick mode for Google image search: the next click on a picture in the page searches it.
+const IMAGE_PICK_JS: &str = r#"(() => {
+  if (window.__artikaPick) return;
+  const tip = document.createElement('div');
+  tip.textContent = 'Click a picture to search it on Google. Esc to cancel.';
+  tip.style.cssText = 'position:fixed;z-index:2147483647;left:50%;top:12px;transform:translateX(-50%);background:#1a73e8;color:#fff;padding:8px 14px;border-radius:99px;font:600 13px system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.3);pointer-events:none';
+  document.documentElement.appendChild(tip);
+  const style = document.createElement('style');
+  style.textContent = 'img{cursor:crosshair!important;outline:2px dashed rgba(26,115,232,.6)!important}';
+  document.documentElement.appendChild(style);
+  const done = () => { window.__artikaPick = false; tip.remove(); style.remove(); removeEventListener('click', pick, true); removeEventListener('keydown', key, true); };
+  const pictureAt = e => {
+    for (const el of document.elementsFromPoint(e.clientX, e.clientY)) {
+      if (el.tagName === 'IMG' && (el.currentSrc || el.src)) return el.currentSrc || el.src;
+      const bg = getComputedStyle(el).backgroundImage;
+      const m = bg && bg.match(/url\(["']?(https?:[^"')]+)/);
+      if (m) return m[1];
+    }
+    return null;
+  };
+  const pick = e => {
+    e.preventDefault(); e.stopImmediatePropagation();
+    const src = pictureAt(e);
+    done();
+    if (!src) return;
+    // X shows smaller copies; ask for the large one.
+    const big = /pbs\.twimg\.com\/media\//.test(src) ? src.replace(/([?&]name=)[a-z0-9]+/, '$1large') : src;
+    window.open('https://artika.invalid/lens?u=' + encodeURIComponent(big), '_blank');
+  };
+  const key = e => { if (e.key === 'Escape') { e.preventDefault(); done(); } };
+  window.__artikaPick = true;
+  addEventListener('click', pick, true);
+  addEventListener('keydown', key, true);
+})()"#;
+
+/// Google image search of a picture from the PC: a new tab at Google Lens, with the
+/// picture put into Google's own upload box (as if dropped there). `data` is base64.
+#[tauri::command]
+fn image_search_upload(app: AppHandle, name: String, mime: String, data: String) -> Result<(), String> {
+    if !mime.starts_with("image/") {
+        return Err("Choose a picture (JPG, PNG, WEBP, ...).".into());
+    }
+    if data.len() > 27_000_000 || data.chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))) {
+        return Err("That picture is too big (20 MB at most).".into());
+    }
+    new_tab_in_active(&app, Some("https://lens.google.com/")).map_err(|_| "Open an X or Discord ID first; the search opens in a new tab of it.".to_string())?;
+    let label = app.state::<AppState>().pages.lock().unwrap().tabs.active().and_then(|t| t.label.clone()).ok_or("No page is open")?;
+    let script = format!(
+        r#"(() => {{
+  if (window.__artikaLensUpload) return;
+  window.__artikaLensUpload = true;
+  const bytes = Uint8Array.from(atob({data}), c => c.charCodeAt(0));
+  const file = new File([bytes], {name}, {{ type: {mime} }});
+  let tries = 0;
+  const put = () => {{
+    const input = document.querySelector('input[type=file][name=encoded_image]') || document.querySelector('input[type=file]');
+    if (!input) {{ if (++tries < 60) setTimeout(put, 250); return; }}
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    input.files = dt.files;
+    input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  }};
+  put();
+}})()"#,
+        data = serde_json::to_string(&data).unwrap(),
+        name = serde_json::to_string(&name).unwrap(),
+        mime = serde_json::to_string(&mime).unwrap(),
+    );
+    // Lens moves to Google's page with the upload box; put the picture in once it is there.
+    std::thread::spawn(move || {
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(250));
+            let url = app.state::<AppState>().pages.lock().unwrap().tabs.by_label(&label).map(|t| t.url.clone());
+            match url {
+                None => return,
+                Some(u) if u.contains("google.") && !u.contains("lens.google.com") => {
+                    std::thread::sleep(Duration::from_millis(600));
+                    pages::eval(&app, &label, &script);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Restore Tabs: brings back every recently closed tab (up to 25), each at the address it
+/// last showed and still signed in. Returns how many came back.
+#[tauri::command]
+fn restore_closed_tabs(app: AppHandle) -> Result<usize, String> {
+    let mut restored = 0;
+    loop {
+        let (id, changes) = app.state::<AppState>().pages.lock().unwrap().tabs.reopen_closed();
+        if id.is_none() {
+            break;
+        }
+        restored += 1;
+        apply(&app, changes)?;
+    }
+    if restored == 0 {
+        return Err("No closed tabs to bring back.".into());
+    }
+    Ok(restored)
+}
+
+/// Saves a report (CSV text) to the user's Downloads folder; returns where.
+#[tauri::command]
+fn save_export(app: AppHandle, name: String, text: String) -> Result<String, String> {
+    let name: String = name.chars().filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).collect();
+    let path = pages::download_target(&app, std::path::Path::new(if name.trim().is_empty() { "export.csv" } else { name.trim() }));
+    // A byte-order mark, so Excel reads names in any language correctly.
+    std::fs::write(&path, format!("\u{feff}{text}")).map_err(|e| format!("Could not save the file: {e}"))?;
+    Ok(path.display().to_string())
+}
+
 fn reopen_closed_tab(app: &AppHandle) -> Result<(), String> {
     let changes = app.state::<AppState>().pages.lock().unwrap().tabs.reopen_closed().1;
     apply(app, changes)
@@ -664,10 +799,14 @@ fn show_home(app: AppHandle, state: State<'_, AppState>) {
 #[tauri::command]
 async fn open_profile(app: AppHandle, state: State<'_, AppState>, kind: String, id: i64, owner: Option<i64>) -> Result<(), String> {
     let owner = check_profile(&state, &kind, id, owner)?;
+    let role = state.session.lock().unwrap().current.as_ref().map(|c| c.user.role.clone()).unwrap_or_default();
     let key = profile_key(&kind, owner, id);
     let changes = {
         let mut p = state.pages.lock().unwrap();
         let has_tabs = p.tabs.all().iter().any(|t| t.key == key);
+        if !has_tabs {
+            check_x_limit(&role, &p.tabs, &key, &kind)?;
+        }
         let carried = if has_tabs { None } else { p.tabs.active().and_then(|t| carry_over_url(t, &kind)) };
         match carried {
             Some(url) => p.tabs.open(&key, &kind, id, owner, &url).1,
@@ -682,6 +821,7 @@ async fn open_profile(app: AppHandle, state: State<'_, AppState>, kind: String, 
 #[tauri::command]
 async fn open_in_profile(app: AppHandle, state: State<'_, AppState>, kind: String, id: i64, owner: Option<i64>) -> Result<(), String> {
     let owner = check_profile(&state, &kind, id, owner)?;
+    let role = state.session.lock().unwrap().current.as_ref().map(|c| c.user.role.clone()).unwrap_or_default();
     let key = profile_key(&kind, owner, id);
     let changes = {
         let mut p = state.pages.lock().unwrap();
@@ -692,6 +832,7 @@ async fn open_in_profile(app: AppHandle, state: State<'_, AppState>, kind: Strin
         if active.key == key {
             return Ok(());
         }
+        check_x_limit(&role, &p.tabs, &key, &kind)?;
         p.tabs.open(&key, &kind, id, owner, &active.url).1
     };
     apply(&app, changes)
@@ -708,6 +849,24 @@ fn carry_over_url(active: &Tab, kind: &str) -> Option<String> {
 
 /// The profile may be opened by the signed-in user: their own, or one in a workspace they
 /// opened (admins and managers). Returns the owner.
+/// Team Leaders (and assistant team leaders) may have at most this many X IDs open at once.
+const TEAM_LEAD_MAX_X_IDS: usize = 8;
+
+/// Refuses a Team Leader's 9th open X ID. `key` is the ID about to get a tab.
+fn check_x_limit(role: &str, tabs: &Tabs, key: &str, kind: &str) -> Result<(), String> {
+    if kind != "x" {
+        return Ok(());
+    }
+    if !matches!(role, "team_lead" | "assistant_team_lead") {
+        return Ok(());
+    }
+    let open: std::collections::HashSet<&str> = tabs.all().iter().filter(|t| t.kind == "x").map(|t| t.key.as_str()).collect();
+    if open.contains(key) || open.len() < TEAM_LEAD_MAX_X_IDS {
+        return Ok(());
+    }
+    Err(format!("Team Leaders can have at most {TEAM_LEAD_MAX_X_IDS} X IDs open at a time. Close all tabs of one X ID first."))
+}
+
 fn check_profile(state: &State<'_, AppState>, kind: &str, id: i64, owner: Option<i64>) -> Result<i64, String> {
     let (owner, allowed) = {
         let s = state.session.lock().unwrap();
@@ -805,18 +964,32 @@ fn navigate(app: AppHandle, state: State<'_, AppState>, address: String) -> Resu
 /// back / forward / reload for the shown tab.
 #[tauri::command]
 fn page_action(app: AppHandle, state: State<'_, AppState>, action: String) -> Result<(), String> {
-    let label = state.pages.lock().unwrap().tabs.active().and_then(|t| t.label.clone()).ok_or("No page is open")?;
+    let (label, back, forward) = {
+        let p = state.pages.lock().unwrap();
+        let tab = p.tabs.active().ok_or("No page is open")?;
+        (tab.label.clone().ok_or("No page is open")?, tab.back_url().map(str::to_string), tab.forward_url().map(str::to_string))
+    };
     let js = match action.as_str() {
-        "back" => "history.back()",
-        "forward" => "history.forward()",
-        "reload" => "location.reload()",
+        "back" => step_js("Back", back.as_deref()),
+        "forward" => step_js("Forward", forward.as_deref()),
+        "reload" => "location.reload()".into(),
         // X's Chat, inside the page (no reload): X's own link when it is on screen, else
         // the same in-page navigation X's router does.
-        "chat" => X_CHAT_JS,
+        "chat" => X_CHAT_JS.into(),
+        "image-pick" => IMAGE_PICK_JS.into(),
         _ => return Err("Unknown action".into()),
     };
-    pages::eval(&app, &label, js);
+    pages::eval(&app, &label, &js);
     Ok(())
+}
+
+/// Back or Forward in a page: the page's own history when it has a step that way, else the
+/// tab's own trail (after the page reloaded or was suspended its history is empty). Never
+/// to X's Home page unless that is where the tab really was.
+fn step_js(way: &str, trail_url: Option<&str>) -> String {
+    let (can, step) = if way == "Back" { ("canGoBack", "history.back()") } else { ("canGoForward", "history.forward()") };
+    let target = serde_json::to_string(&trail_url).unwrap_or_else(|_| "null".into());
+    format!("(() => {{ const t = {target}; if (window.navigation && navigation.{can} === false) {{ if (t && t !== location.href) location.href = t; }} else {step}; }})()")
 }
 
 /// Every 15 s: renew the session and pick up profile changes; sign out on lock,
@@ -886,6 +1059,7 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
         .manage(updates::Pending::default())
         .setup(move |app| {
             let vault = Vault::open(data_dir(app.handle()).join("vault"))?;
@@ -919,9 +1093,18 @@ fn main() {
                         }
                     }
                 }
-                WindowEvent::CloseRequested { .. } => save_tabs(&handle, true),
+                WindowEvent::CloseRequested { api, .. } => {
+                    save_tabs(&handle, true);
+                    // With the tray icon, closing the window keeps ARTIKA running: X and
+                    // Discord notifications keep coming as Windows notifications.
+                    if tray::keeps_running() {
+                        api.prevent_close();
+                        tray::hide_main(&handle);
+                    }
+                }
                 _ => {}
             });
+            tray::create(app.handle());
             start_maintenance_check(app.handle().clone());
             notify::start(app.handle().clone());
             follows::start(app.handle().clone());
@@ -950,6 +1133,9 @@ fn main() {
             cycle_tab,
             navigate,
             page_action,
+            restore_closed_tabs,
+            save_export,
+            image_search_upload,
             zoom_page,
             notify::inbox,
             notify::inbox_read,
@@ -982,7 +1168,8 @@ fn main() {
             team::user_action,
             team::admin_action,
             follows::follow_counts,
-            follows::follow_report
+            follows::follow_report,
+            tray::desktop_notify
         ])
         .run(context)
         .expect("error while running Super ARTIKA");
